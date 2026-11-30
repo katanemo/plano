@@ -484,7 +484,7 @@ jobs:
   # ──────────────────────────────────────────────
   e2e-demo-preference:
     needs: docker-build
-    runs-on: ubuntu-latest-m
+    runs-on: ubuntu-24.04 # ponytail: hurl needs libxml2.so.2, gone on 26.04
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -536,7 +536,7 @@ jobs:
   # ──────────────────────────────────────────────
   e2e-demo-currency:
     needs: docker-build
-    runs-on: ubuntu-latest-m
+    runs-on: ubuntu-24.04 # ponytail: hurl needs libxml2.so.2, gone on 26.04
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
