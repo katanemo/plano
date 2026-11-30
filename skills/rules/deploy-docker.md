@@ -75,6 +75,6 @@ overrides:
 **Ports exposed by Plano's container:**
 - All `port` values from your `listeners` blocks are automatically mapped
 - `9901` — Envoy admin interface (for advanced debugging)
-- `12001` — Plano internal management API
+- Port `12001` is an internal listener and is not published; point clients and agents at your model listener (12000 by default)
 
 Reference: https://github.com/katanemo/archgw

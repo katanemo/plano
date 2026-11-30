@@ -104,7 +104,7 @@ from openai import AsyncOpenAI
 app = FastAPI()
 
 # Point to Plano's LLM gateway - it handles model routing for you
-llm = AsyncOpenAI(base_url="http://localhost:12001/v1", api_key="EMPTY")
+llm = AsyncOpenAI(base_url="http://localhost:12000/v1", api_key="EMPTY")
 
 @app.post("/v1/chat/completions")
 async def chat(request: Request):

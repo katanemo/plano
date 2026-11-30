@@ -6,13 +6,24 @@ use common::http::Client;
 use common::llm_providers::LlmProviders;
 use common::ratelimit;
 use common::stats::Gauge;
-use log::trace;
+use log::{info, trace};
 use proxy_wasm::traits::*;
 use proxy_wasm::types::*;
+use serde::Deserialize;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
+
+/// Per-listener options for this filter instance. They are read from the same
+/// plugin configuration as the gateway config, so the Envoy template can turn
+/// them on for one listener without touching the others.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ListenerOptions {
+    /// Reject requests that do not carry the internal provider hint.
+    #[serde(default)]
+    pub require_provider_hint: bool,
+}
 
 #[derive(Debug)]
 pub struct CallContext {}
@@ -24,6 +35,7 @@ pub struct FilterContext {
     callouts: RefCell<HashMap<u32, CallContext>>,
     llm_providers: Option<Rc<LlmProviders>>,
     overrides: Rc<Option<Overrides>>,
+    require_provider_hint: bool,
 }
 
 impl FilterContext {
@@ -33,6 +45,7 @@ impl FilterContext {
             metrics: Rc::new(Metrics::new()),
             llm_providers: None,
             overrides: Rc::new(None),
+            require_provider_hint: false,
         }
     }
 }
@@ -61,6 +74,15 @@ impl RootContext for FilterContext {
             Err(err) => panic!("Invalid arch config \"{:?}\"", err),
         };
 
+        let listener_options: ListenerOptions = match serde_yaml::from_slice(&config_bytes) {
+            Ok(options) => options,
+            Err(err) => panic!("Invalid llm_gateway listener options \"{:?}\"", err),
+        };
+        self.require_provider_hint = listener_options.require_provider_hint;
+        if self.require_provider_hint {
+            info!("llm_gateway: requests without a provider hint will be rejected");
+        }
+
         ratelimit::ratelimits(Some(config.ratelimits.unwrap_or_default()));
         self.overrides = Rc::new(config.overrides);
 
@@ -86,6 +108,7 @@ impl RootContext for FilterContext {
                     .expect("LLM Providers must exist when Streams are being created"),
             ),
             Rc::clone(&self.overrides),
+            self.require_provider_hint,
         )))
     }
 
@@ -118,5 +141,26 @@ impl Context for FilterContext {
         if let Some(status) = self.get_http_call_response_header(":status") {
             trace!("response status: {:?}", status);
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ListenerOptions;
+
+    #[test]
+    fn require_provider_hint_defaults_to_false() {
+        let options: ListenerOptions =
+            serde_yaml::from_str("version: v0.1\nmodel_providers: []\n").unwrap();
+        assert!(!options.require_provider_hint);
+    }
+
+    #[test]
+    fn require_provider_hint_is_read_from_plugin_config() {
+        let options: ListenerOptions = serde_yaml::from_str(
+            "require_provider_hint: true\nversion: v0.1\nmodel_providers: []\n",
+        )
+        .unwrap();
+        assert!(options.require_provider_hint);
     }
 }

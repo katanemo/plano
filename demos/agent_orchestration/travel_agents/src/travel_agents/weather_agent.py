@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 # Configuration for plano LLM gateway
 LLM_GATEWAY_ENDPOINT = os.getenv(
-    "LLM_GATEWAY_ENDPOINT", "http://host.docker.internal:12001/v1"
+    "LLM_GATEWAY_ENDPOINT", "http://host.docker.internal:12000/v1"
 )
 WEATHER_MODEL = "openai/gpt-5.2"
 LOCATION_MODEL = "openai/gpt-4o-mini"
