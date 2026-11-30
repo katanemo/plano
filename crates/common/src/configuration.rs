@@ -668,6 +668,8 @@ pub enum LlmProviderType {
     Plano,
     #[serde(rename = "chatgpt")]
     ChatGPT,
+    #[serde(rename = "coreweave")]
+    CoreWeave,
     #[serde(rename = "digitalocean")]
     DigitalOcean,
     #[serde(rename = "vercel")]
@@ -702,6 +704,7 @@ impl Display for LlmProviderType {
             LlmProviderType::AmazonBedrock => write!(f, "amazon_bedrock"),
             LlmProviderType::Plano => write!(f, "plano"),
             LlmProviderType::ChatGPT => write!(f, "chatgpt"),
+            LlmProviderType::CoreWeave => write!(f, "coreweave"),
             LlmProviderType::DigitalOcean => write!(f, "digitalocean"),
             LlmProviderType::Vercel => write!(f, "vercel"),
             LlmProviderType::OpenRouter => write!(f, "openrouter"),

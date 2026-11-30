@@ -123,6 +123,16 @@ OpenAI
       - model: openai/gpt-4o
         access_key: $OPENAI_API_KEY
 
+CoreWeave Serverless Inference
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use the ``coreweave/`` prefix before a model ID from the
+`CoreWeave model catalog <https://docs.coreweave.com/products/inference/serverless/models>`_,
+for example ``coreweave/meta-llama/Llama-3.1-8B-Instruct``.
+Plano sends chat completions to ``https://api.inference.wandb.ai/v1``.
+For zero-config startup, set ``COREWEAVE_INFERENCE_API_KEY`` to a CoreWeave
+Forge API key or supply the key in the client's Authorization header.
+
 Anthropic
 ~~~~~~~~~
 
