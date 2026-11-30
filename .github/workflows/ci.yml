@@ -269,6 +269,8 @@ jobs:
   # ──────────────────────────────────────────────
   test-prompt-gateway:
     needs: docker-build
+    # Fork PRs get no repo secrets, so provider calls 4xx. Skip rather than fail red.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -319,6 +321,8 @@ jobs:
   # ──────────────────────────────────────────────
   test-model-alias-routing:
     needs: docker-build
+    # Fork PRs get no repo secrets, so provider calls 4xx. Skip rather than fail red.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -386,6 +390,8 @@ jobs:
   # ──────────────────────────────────────────────
   test-responses-api-with-state:
     needs: docker-build
+    # Fork PRs get no repo secrets, so provider calls 4xx. Skip rather than fail red.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -436,6 +442,8 @@ jobs:
   # ──────────────────────────────────────────────
   e2e-plano-tests:
     needs: docker-build
+    # Fork PRs get no repo secrets, so provider calls 4xx. Skip rather than fail red.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest-m
     strategy:
       fail-fast: false
@@ -501,6 +509,8 @@ jobs:
   # ──────────────────────────────────────────────
   e2e-demo-preference:
     needs: docker-build
+    # Fork PRs get no repo secrets, so provider calls 4xx. Skip rather than fail red.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04 # hurl needs libxml2.so.2, gone on 26.04
     steps:
       - name: Checkout code
@@ -553,6 +563,8 @@ jobs:
   # ──────────────────────────────────────────────
   e2e-demo-currency:
     needs: docker-build
+    # Fork PRs get no repo secrets, so provider calls 4xx. Skip rather than fail red.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04 # hurl needs libxml2.so.2, gone on 26.04
     steps:
       - name: Checkout code
