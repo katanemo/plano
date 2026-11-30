@@ -71,7 +71,7 @@ jobs:
         run: curl -LsSf https://astral.sh/uv/install.sh | sh
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.99.1 # ponytail: 1.100 duplicate _initialize wasm link error, unpin when fixed
+        uses: dtolnay/rust-toolchain@1.99.1 # 1.100 duplicate _initialize wasm link error, unpin when fixed
         with:
           targets: wasm32-wasip1
 
@@ -484,7 +484,7 @@ jobs:
   # ──────────────────────────────────────────────
   e2e-demo-preference:
     needs: docker-build
-    runs-on: ubuntu-24.04 # ponytail: hurl needs libxml2.so.2, gone on 26.04
+    runs-on: ubuntu-24.04 # hurl needs libxml2.so.2, gone on 26.04
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -536,7 +536,7 @@ jobs:
   # ──────────────────────────────────────────────
   e2e-demo-currency:
     needs: docker-build
-    runs-on: ubuntu-24.04 # ponytail: hurl needs libxml2.so.2, gone on 26.04
+    runs-on: ubuntu-24.04 # hurl needs libxml2.so.2, gone on 26.04
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
