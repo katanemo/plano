@@ -511,8 +511,8 @@ jobs:
 
       - name: Install hurl
         run: |
-          curl --location --remote-name https://github.com/Orange-OpenSource/hurl/releases/download/4.0.0/hurl_4.0.0_amd64.deb
-          sudo apt-get install -y ./hurl_4.0.0_amd64.deb
+          curl -fsSL https://github.com/Orange-OpenSource/hurl/releases/download/8.1.0/hurl-8.1.0-x86_64-unknown-linux-gnu.tar.gz | sudo tar -xz -C /usr/local --strip-components=1
+          hurl --version
 
       - name: Install plano gateway and test dependencies
         run: |
@@ -563,8 +563,8 @@ jobs:
 
       - name: Install hurl
         run: |
-          curl --location --remote-name https://github.com/Orange-OpenSource/hurl/releases/download/4.0.0/hurl_4.0.0_amd64.deb
-          sudo apt-get install -y ./hurl_4.0.0_amd64.deb
+          curl -fsSL https://github.com/Orange-OpenSource/hurl/releases/download/8.1.0/hurl-8.1.0-x86_64-unknown-linux-gnu.tar.gz | sudo tar -xz -C /usr/local --strip-components=1
+          hurl --version
 
       - name: Install plano gateway and test dependencies
         run: |
