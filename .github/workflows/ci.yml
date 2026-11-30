@@ -71,7 +71,7 @@ jobs:
         run: curl -LsSf https://astral.sh/uv/install.sh | sh
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.99.1 # 1.100 duplicate _initialize wasm link error, unpin when fixed
         with:
           targets: wasm32-wasip1
 
@@ -183,7 +183,7 @@ jobs:
           load: true
           tags: |
             ${{ env.PLANO_DOCKER_IMAGE }}
-            ${{ env.DOCKER_IMAGE }}:0.4.39
+            ${{ env.DOCKER_IMAGE }}:0.4.40
             ${{ env.DOCKER_IMAGE }}:latest
           build-args: |
             DEBIAN_SECURITY_ASOF=${{ github.run_id }}
@@ -191,7 +191,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Save image as artifact
-        run: docker save ${{ env.PLANO_DOCKER_IMAGE }} ${{ env.DOCKER_IMAGE }}:0.4.39 ${{ env.DOCKER_IMAGE }}:latest -o /tmp/plano-image.tar
+        run: docker save ${{ env.PLANO_DOCKER_IMAGE }} ${{ env.DOCKER_IMAGE }}:0.4.40 ${{ env.DOCKER_IMAGE }}:latest -o /tmp/plano-image.tar
 
       - name: Upload image artifact
         uses: actions/upload-artifact@v6
@@ -484,7 +484,7 @@ jobs:
   # ──────────────────────────────────────────────
   e2e-demo-preference:
     needs: docker-build
-    runs-on: ubuntu-latest-m
+    runs-on: ubuntu-24.04 # hurl needs libxml2.so.2, gone on 26.04
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -511,8 +511,8 @@ jobs:
 
       - name: Install hurl
         run: |
-          curl --location --remote-name https://github.com/Orange-OpenSource/hurl/releases/download/4.0.0/hurl_4.0.0_amd64.deb
-          sudo dpkg -i hurl_4.0.0_amd64.deb
+          curl -fsSL https://github.com/Orange-OpenSource/hurl/releases/download/8.1.0/hurl-8.1.0-x86_64-unknown-linux-gnu.tar.gz | sudo tar -xz -C /usr/local --strip-components=1
+          hurl --version
 
       - name: Install plano gateway and test dependencies
         run: |
@@ -536,7 +536,7 @@ jobs:
   # ──────────────────────────────────────────────
   e2e-demo-currency:
     needs: docker-build
-    runs-on: ubuntu-latest-m
+    runs-on: ubuntu-24.04 # hurl needs libxml2.so.2, gone on 26.04
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -563,8 +563,8 @@ jobs:
 
       - name: Install hurl
         run: |
-          curl --location --remote-name https://github.com/Orange-OpenSource/hurl/releases/download/4.0.0/hurl_4.0.0_amd64.deb
-          sudo dpkg -i hurl_4.0.0_amd64.deb
+          curl -fsSL https://github.com/Orange-OpenSource/hurl/releases/download/8.1.0/hurl-8.1.0-x86_64-unknown-linux-gnu.tar.gz | sudo tar -xz -C /usr/local --strip-components=1
+          hurl --version
 
       - name: Install plano gateway and test dependencies
         run: |
