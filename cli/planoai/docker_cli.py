@@ -71,8 +71,10 @@ def docker_start_plano_detached(
     docker_config = _prepare_docker_config(plano_config_file)
     env_args = [item for key, value in env.items() for item in ["-e", f"{key}={value}"]]
 
+    # Only the user's gateway listeners and the Envoy admin port are published.
+    # The internal LLM egress listener (12001) injects provider credentials and
+    # must stay reachable only from inside the container.
     port_mappings = [
-        "12001:12001",
         "19901:9901",
     ]
 

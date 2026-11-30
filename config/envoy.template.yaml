@@ -476,10 +476,15 @@ static_resources:
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
 
+    # Internal listener: brightstaff forwards already-filtered requests here and
+    # the llm_gateway filter injects provider credentials. It must only be
+    # reachable from inside the Plano process group, so it binds to loopback and
+    # the llm_gateway filter rejects requests that lack the provider hint.
+    # Clients should use the model listener instead.
     - name: egress_traffic_llm
       address:
         socket_address:
-          address: 0.0.0.0
+          address: 127.0.0.1
           port_value: 12001
       filter_chains:
         - filters:
@@ -583,6 +588,7 @@ static_resources:
                           configuration:
                             "@type": "type.googleapis.com/google.protobuf.StringValue"
                             value: |
+                                require_provider_hint: true
                                 {{ plano_llm_config | indent(32) }}
                           vm_config:
                             runtime: "envoy.wasm.runtime.v8"
@@ -1140,7 +1146,7 @@ static_resources:
               - endpoint:
                   address:
                     socket_address:
-                      address: 0.0.0.0
+                      address: 127.0.0.1
                       port_value: 12001
                   hostname: arch_listener_llm
 

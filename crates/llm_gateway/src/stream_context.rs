@@ -56,6 +56,56 @@ pub struct StreamContext {
     http_protocol: Option<String>,
     sse_buffer: Option<SseStreamBuffer>,
     sse_chunk_processor: Option<SseChunkProcessor>,
+    /// When true, requests that arrive without the internal provider hint
+    /// header are rejected instead of falling back to the default provider.
+    /// Set on internal-only listeners that are expected to be reached only
+    /// through brightstaff, which always sets the hint.
+    require_provider_hint: bool,
+}
+
+/// Outcome of picking an upstream provider for a request.
+#[derive(Debug)]
+pub(crate) struct ProviderSelection {
+    pub provider: Arc<LlmProvider>,
+    pub used_default_fallback: bool,
+}
+
+/// Error returned when an internal listener receives a request with no
+/// provider hint.
+pub(crate) const MISSING_PROVIDER_HINT_ERROR: &str =
+    "request is missing the internal provider hint";
+
+/// Pick the upstream provider for a request.
+///
+/// * With a hint that matches a configured provider, that provider is used.
+/// * With no hint, the request is rejected when `require_hint` is set.
+///   Otherwise (and for a hint that matches no provider) the default provider
+///   is used if one is configured. The fallback keeps prompt_gateway traffic
+///   working, since prompt_gateway does not know the model configuration.
+pub(crate) fn resolve_llm_provider(
+    llm_providers: &LlmProviders,
+    provider_hint: Option<String>,
+    require_hint: bool,
+) -> Result<ProviderSelection, String> {
+    let provider_hint = provider_hint.filter(|hint| !hint.trim().is_empty());
+
+    if require_hint && provider_hint.is_none() {
+        return Err(MISSING_PROVIDER_HINT_ERROR.to_string());
+    }
+
+    match routing::get_llm_provider(llm_providers, provider_hint.map(Into::into)) {
+        Ok(provider) => Ok(ProviderSelection {
+            provider,
+            used_default_fallback: false,
+        }),
+        Err(err) => match llm_providers.default() {
+            Some(provider) => Ok(ProviderSelection {
+                provider,
+                used_default_fallback: true,
+            }),
+            None => Err(err),
+        },
+    }
 }
 
 impl StreamContext {
@@ -63,6 +113,7 @@ impl StreamContext {
         metrics: Rc<Metrics>,
         llm_providers: Rc<LlmProviders>,
         overrides: Rc<Option<Overrides>>,
+        require_provider_hint: bool,
     ) -> Self {
         StreamContext {
             metrics,
@@ -87,6 +138,7 @@ impl StreamContext {
             http_protocol: None,
             sse_buffer: None,
             sse_chunk_processor: None,
+            require_provider_hint,
         }
     }
 
@@ -131,35 +183,41 @@ impl StreamContext {
     }
 
     fn select_llm_provider(&mut self) -> Result<(), String> {
-        let provider_hint = self
-            .get_http_request_header(ARCH_PROVIDER_HINT_HEADER)
-            .map(|llm_name| llm_name.into());
+        let provider_hint = self.get_http_request_header(ARCH_PROVIDER_HINT_HEADER);
 
-        // Try to get provider with hint, fallback to default if error
-        // This handles prompt_gateway requests which don't set ARCH_PROVIDER_HINT_HEADER
-        // since prompt_gateway doesn't have access to model configuration.
-        // brightstaff (model proxy) always validates and sets the provider hint.
-        let provider = match routing::get_llm_provider(&self.llm_providers, provider_hint) {
-            Ok(provider) => provider,
-            Err(err) => {
-                // Try default provider as fallback
-                match self.llm_providers.default() {
-                    Some(default_provider) => {
-                        info!(
-                            "request_id={}: provider selection failed, using default provider",
-                            self.request_identifier()
-                        );
-                        default_provider
-                    }
-                    None => {
-                        error!(
-                            "request_id={}: provider selection failed, error='{}' and no default provider configured",
-                            self.request_identifier(),
-                            err
-                        );
-                        return Err(err);
-                    }
+        let selection = resolve_llm_provider(
+            &self.llm_providers,
+            provider_hint.clone(),
+            self.require_provider_hint,
+        );
+
+        let provider = match selection {
+            Ok(ProviderSelection {
+                provider,
+                used_default_fallback,
+            }) => {
+                if used_default_fallback {
+                    info!(
+                        "request_id={}: provider selection failed, using default provider",
+                        self.request_identifier()
+                    );
                 }
+                provider
+            }
+            Err(err) => {
+                if self.require_provider_hint && provider_hint.is_none() {
+                    warn!(
+                        "request_id={}: rejecting request without provider hint on internal listener",
+                        self.request_identifier()
+                    );
+                } else {
+                    error!(
+                        "request_id={}: provider selection failed, error='{}' and no default provider configured",
+                        self.request_identifier(),
+                        err
+                    );
+                }
+                return Err(err);
             }
         };
 
@@ -168,8 +226,7 @@ impl StreamContext {
         info!(
             "request_id={}: provider selected, hint='{}' selected='{}'",
             self.request_identifier(),
-            self.get_http_request_header(ARCH_PROVIDER_HINT_HEADER)
-                .unwrap_or("none".to_string()),
+            provider_hint.unwrap_or("none".to_string()),
             self.llm_provider.as_ref().unwrap().name
         );
 
@@ -1407,5 +1464,68 @@ mod tests {
         // before the call), but the helper itself must not panic if invoked
         // directly with response_tokens == 0.
         assert_eq!(compute_token_throughput(1000, 0), (0, None));
+    }
+}
+
+#[cfg(test)]
+mod provider_selection_tests {
+    use super::{resolve_llm_provider, MISSING_PROVIDER_HINT_ERROR};
+    use common::configuration::LlmProvider;
+    use common::llm_providers::LlmProviders;
+
+    fn provider(name: &str, default: bool) -> LlmProvider {
+        serde_yaml::from_str(&format!(
+            "name: {name}\nmodel: {name}\nprovider_interface: openai\ndefault: {default}\n"
+        ))
+        .expect("valid provider yaml")
+    }
+
+    fn providers(with_default: bool) -> LlmProviders {
+        LlmProviders::try_from(vec![
+            provider("openai/gpt-4o-mini", with_default),
+            provider("openai/gpt-4o", false),
+        ])
+        .expect("valid providers")
+    }
+
+    #[test]
+    fn hint_selects_named_provider() {
+        for require_hint in [false, true] {
+            let selection = resolve_llm_provider(
+                &providers(true),
+                Some("openai/gpt-4o".to_string()),
+                require_hint,
+            )
+            .unwrap();
+            assert_eq!(selection.provider.name, "openai/gpt-4o");
+            assert!(!selection.used_default_fallback);
+        }
+    }
+
+    #[test]
+    fn missing_hint_falls_back_to_default_when_not_required() {
+        let selection = resolve_llm_provider(&providers(true), None, false).unwrap();
+        assert_eq!(selection.provider.name, "openai/gpt-4o-mini");
+        assert!(selection.used_default_fallback);
+    }
+
+    #[test]
+    fn missing_hint_is_rejected_when_required() {
+        let err = resolve_llm_provider(&providers(true), None, true).unwrap_err();
+        assert_eq!(err, MISSING_PROVIDER_HINT_ERROR);
+    }
+
+    #[test]
+    fn blank_hint_is_treated_as_missing_when_required() {
+        for hint in ["", "   "] {
+            let err =
+                resolve_llm_provider(&providers(true), Some(hint.to_string()), true).unwrap_err();
+            assert_eq!(err, MISSING_PROVIDER_HINT_ERROR);
+        }
+    }
+
+    #[test]
+    fn missing_hint_without_default_is_an_error() {
+        assert!(resolve_llm_provider(&providers(false), None, false).is_err());
     }
 }
