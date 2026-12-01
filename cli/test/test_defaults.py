@@ -27,6 +27,7 @@ def test_zero_env_vars_produces_pure_passthrough():
         assert provider.get("default") is not True
     # All known providers should be listed.
     names = {p["name"] for p in cfg["model_providers"]}
+    assert "coreweave" in names
     assert "digitalocean" in names
     assert "vercel" in names
     assert "openrouter" in names
@@ -79,6 +80,14 @@ def test_tracing_block_points_at_local_console():
 def test_synthesized_config_validates_against_schema():
     cfg = synthesize_default_config(env={"OPENAI_API_KEY": "sk"})
     jsonschema.validate(cfg, _schema())
+
+
+def test_coreweave_uses_forge_key_and_wildcard():
+    cfg = synthesize_default_config(env={"COREWEAVE_INFERENCE_API_KEY": "test"})
+    provider = next(p for p in cfg["model_providers"] if p["name"] == "coreweave")
+    assert provider["access_key"] == "$COREWEAVE_INFERENCE_API_KEY"
+    assert provider["model"] == "coreweave/*"
+    assert provider["base_url"] == "https://api.inference.wandb.ai/v1"
 
 
 def test_provider_defaults_digitalocean_is_configured():

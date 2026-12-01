@@ -197,6 +197,7 @@ properties:
             - xiaomi
             - gemini
             - chatgpt
+            - coreweave
             - digitalocean
             - vercel
             - openrouter
@@ -256,6 +257,7 @@ properties:
             - xiaomi
             - gemini
             - chatgpt
+            - coreweave
             - digitalocean
             - vercel
             - openrouter
