@@ -269,6 +269,8 @@ jobs:
   # ──────────────────────────────────────────────
   test-prompt-gateway:
     needs: docker-build
+    # Fork PRs get no repo secrets, so provider calls 4xx. Skip rather than fail red.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -319,6 +321,8 @@ jobs:
   # ──────────────────────────────────────────────
   test-model-alias-routing:
     needs: docker-build
+    # Fork PRs get no repo secrets, so provider calls 4xx. Skip rather than fail red.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -352,6 +356,23 @@ jobs:
             tests/e2e/uv.lock
             cli/uv.lock
 
+      # The alias suite runs `planoai up` natively, so the CLI needs local
+      # plugins/binary. Seed them from the image built by docker-build;
+      # otherwise it falls through to a GitHub release that does not exist
+      # yet on release-bump commits.
+      - name: Seed ~/.plano cache from image
+        run: |
+          VERSION=$(sed -nE 's/^__version__ = "(.*)"$/\1/p' cli/planoai/__init__.py)
+          mkdir -p ~/.plano/plugins ~/.plano/bin
+          cid=$(docker create ${{ env.PLANO_DOCKER_IMAGE }})
+          docker cp "$cid":/etc/envoy/proxy-wasm-plugins/prompt_gateway.wasm ~/.plano/plugins/prompt_gateway.wasm
+          docker cp "$cid":/etc/envoy/proxy-wasm-plugins/llm_gateway.wasm ~/.plano/plugins/llm_gateway.wasm
+          docker cp "$cid":/app/brightstaff ~/.plano/bin/brightstaff
+          docker rm "$cid"
+          chmod +x ~/.plano/bin/brightstaff
+          echo "$VERSION" > ~/.plano/plugins/wasm.version
+          echo "$VERSION" > ~/.plano/bin/brightstaff.version
+
       - name: Run model alias routing tests
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -369,6 +390,8 @@ jobs:
   # ──────────────────────────────────────────────
   test-responses-api-with-state:
     needs: docker-build
+    # Fork PRs get no repo secrets, so provider calls 4xx. Skip rather than fail red.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -419,6 +442,8 @@ jobs:
   # ──────────────────────────────────────────────
   e2e-plano-tests:
     needs: docker-build
+    # Fork PRs get no repo secrets, so provider calls 4xx. Skip rather than fail red.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest-m
     strategy:
       fail-fast: false
@@ -484,6 +509,8 @@ jobs:
   # ──────────────────────────────────────────────
   e2e-demo-preference:
     needs: docker-build
+    # Fork PRs get no repo secrets, so provider calls 4xx. Skip rather than fail red.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04 # hurl needs libxml2.so.2, gone on 26.04
     steps:
       - name: Checkout code
@@ -536,6 +563,8 @@ jobs:
   # ──────────────────────────────────────────────
   e2e-demo-currency:
     needs: docker-build
+    # Fork PRs get no repo secrets, so provider calls 4xx. Skip rather than fail red.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04 # hurl needs libxml2.so.2, gone on 26.04
     steps:
       - name: Checkout code
