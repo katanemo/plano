@@ -1,6 +1,6 @@
 Plano Docs v0.4.40
 llms.txt (auto-generated)
-Generated (UTC): 2026-11-30T21:59:59.792532+00:00
+Generated (UTC): 2026-12-01T21:38:15.675357+00:00
 
 Table of contents
 - Agents (concepts/agents)
