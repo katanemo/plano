@@ -48,9 +48,12 @@ fn push_tool_call(messages: &mut Vec<Message>, tool_call: OpenAIToolCall) {
         }
     }
 
+    // Empty text rather than no content: some OpenAI-compatible providers
+    // (Cloudflare Workers AI) reject an assistant message without `content`,
+    // and the Anthropic and Bedrock transforms skip empty text.
     messages.push(Message {
         role: Role::Assistant,
-        content: None,
+        content: Some(MessageContent::Text(String::new())),
         name: None,
         tool_call_id: None,
         tool_calls: Some(vec![tool_call]),
@@ -1744,6 +1747,36 @@ mod tests {
                 .map(|c| c.to_string()),
             Some("test result: ok".to_string())
         );
+    }
+
+    #[test]
+    fn test_responses_function_call_only_turn_serializes_empty_content() {
+        use crate::apis::openai_responses::ResponsesAPIRequest;
+
+        let json = serde_json::json!({
+            "model": "gpt-oss-120b",
+            "input": [
+                {"role": "user", "content": "what's the weather?"},
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "get_weather",
+                    "arguments": "{\"city\":\"Toronto\"}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": "4C, cloudy"
+                }
+            ]
+        });
+        let req: ResponsesAPIRequest = serde_json::from_value(json).expect("should parse");
+        let converted = ChatCompletionsRequest::try_from(req).expect("conversion should succeed");
+
+        assert!(matches!(converted.messages[1].role, Role::Assistant));
+        let serialized = serde_json::to_value(&converted.messages[1]).unwrap();
+        assert_eq!(serialized["content"], serde_json::json!(""));
+        assert_eq!(serialized["tool_calls"][0]["id"], "call_1");
     }
 
     /// A `function_call` missing `arguments` is malformed, so it degrades to a preserved
