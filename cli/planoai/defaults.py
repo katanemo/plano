@@ -105,6 +105,15 @@ PROVIDER_DEFAULTS: list[ProviderDefault] = [
         base_url="https://api.edenai.run/v3",
         model_pattern="edenai/*",
     ),
+    # IteraCompute is a multi-model OpenAI-compatible gateway routing across
+    # Claude, GPT, Gemini, DeepSeek, Qwen, GLM, Kimi, and MiniMax behind one
+    # API key — same treatment as OpenRouter and Eden AI.
+    ProviderDefault(
+        name="iteracompute",
+        env_var="ITERACOMPUTE_API_KEY",
+        base_url="https://api.iteracompute.com/v1",
+        model_pattern="iteracompute/*",
+    ),
 ]
 
 
