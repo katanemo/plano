@@ -1,5 +1,6 @@
 use bytes::Bytes;
 use common::configuration::ResolvedFilterChain;
+use hermesllm::clients::SupportedAPIsFromClient;
 use http_body_util::combinators::BoxBody;
 use http_body_util::StreamBody;
 use hyper::body::Frame;
@@ -7,10 +8,10 @@ use hyper::header::HeaderMap;
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry::KeyValue;
 use std::time::Instant;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
-use tracing::{debug, info, warn, Instrument};
+use tracing::{debug, error, info, warn, Instrument};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::handlers::agents::pipeline::{PipelineError, PipelineProcessor};
@@ -27,7 +28,7 @@ use crate::router::orchestrator::OrchestratorService;
 use crate::session_cache::{record_route_visit, RouteVisit, SessionBinding};
 use crate::signals::otel::emit_signals_to_span;
 use crate::signals::{SignalAnalyzer, FLAG_MARKER};
-use crate::tracing::{llm, set_service_name};
+use crate::tracing::{llm, plano, set_service_name};
 use hermesllm::apis::openai::Message;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -675,30 +676,308 @@ where
     }
 }
 
-/// Creates a streaming response that processes each raw chunk through output filters.
-/// Filters receive the raw LLM response bytes and request path (any API shape; not limited to
-/// chat completions). On filter error mid-stream the original chunk is passed through (headers already sent).
-pub fn create_streaming_response_with_output_filter<S, P>(
+/// Why a model-listener output filter chain refused a chunk. Every variant fails closed: the
+/// chunk that was refused, and everything after it, never reaches the client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutputFilterFailure {
+    /// A filter answered 4xx: a deliberate policy denial.
+    Denied {
+        agent: String,
+        status: u16,
+        body: String,
+    },
+    /// Anything else: 5xx, transport error or timeout, unknown agent, parse error.
+    Failed { error: String },
+}
+
+impl From<PipelineError> for OutputFilterFailure {
+    fn from(err: PipelineError) -> Self {
+        match err {
+            PipelineError::ClientError {
+                agent,
+                status,
+                body,
+            } => Self::Denied {
+                agent,
+                status,
+                body,
+            },
+            other => Self::Failed {
+                error: other.to_string(),
+            },
+        }
+    }
+}
+
+impl OutputFilterFailure {
+    fn outcome_label(&self) -> &'static str {
+        match self {
+            Self::Denied { .. } => metric_labels::OUTPUT_FILTER_DENIED,
+            Self::Failed { .. } => metric_labels::OUTPUT_FILTER_ERROR,
+        }
+    }
+}
+
+/// How to tell a client that is already receiving a response that it was cut off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalErrorFormat {
+    /// Not an SSE body. There is nowhere to put an in-band marker, so the body just ends.
+    Plain,
+    /// `data: {"error":{...}}`, the error shape of an OpenAI Chat Completions stream. The OpenAI
+    /// SDKs raise on an `error` key.
+    OpenAiChatSse,
+    /// `event: error` with a Responses-API `error` event (`type`, `code`, `message`) that also
+    /// carries an `error` object, so both `type`-keyed clients and the OpenAI SDKs see an error.
+    OpenAiResponsesSse,
+    /// `event: error` followed by `data: {"type":"error","error":{...}}`. The Anthropic SDKs raise
+    /// on this. They skip unnamed events, so the OpenAI shape would be ignored.
+    AnthropicSse,
+}
+
+impl TerminalErrorFormat {
+    /// Picks the format from the client API (`request_path`). The body counts as SSE when the
+    /// upstream says `text/event-stream` or when a streaming request got a 2xx: translated
+    /// streams (e.g. Bedrock ConverseStream) reach brightstaff as SSE but keep the provider's
+    /// `Content-Type`.
+    pub fn for_response(
+        content_type: Option<&str>,
+        is_streaming_success: bool,
+        request_path: &str,
+    ) -> Self {
+        let is_sse = is_streaming_success
+            || content_type.is_some_and(|ct| {
+                ct.trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("text/event-stream")
+            });
+        if !is_sse {
+            return Self::Plain;
+        }
+        match SupportedAPIsFromClient::from_endpoint(request_path) {
+            Some(SupportedAPIsFromClient::AnthropicMessagesAPI(_)) => Self::AnthropicSse,
+            Some(SupportedAPIsFromClient::OpenAIResponsesAPI(_)) => Self::OpenAiResponsesSse,
+            _ => Self::OpenAiChatSse,
+        }
+    }
+}
+
+const OUTPUT_FILTER_FAILED_MESSAGE: &str = "output filter chain failed; response terminated";
+pub(crate) const OUTPUT_FILTER_DENIED_MESSAGE: &str =
+    "output filter denied the response; response terminated";
+
+/// Builds the SSE event that ends a stream an output filter refused mid-way. Returns `None` for
+/// plain bodies. Neither the filter's response body nor the error detail is included: both can
+/// contain the model output that was being filtered (a 4xx from a filter framework often echoes
+/// its input).
+///
+/// What was forwarded before always ends on an event boundary (see [`SseEventBoundary`]); the
+/// leading blank line only guards streams whose events never end in a blank line.
+fn terminal_error_event(
+    format: TerminalErrorFormat,
+    failure: &OutputFilterFailure,
+) -> Option<Bytes> {
+    // Anthropic clients and agent loops treat `api_error` as a transient server fault and may
+    // retry; a denial is not one.
+    let (message, code, anthropic_type) = match failure {
+        OutputFilterFailure::Denied { .. } => (
+            OUTPUT_FILTER_DENIED_MESSAGE,
+            "output_filter_denied",
+            "permission_error",
+        ),
+        OutputFilterFailure::Failed { .. } => (
+            OUTPUT_FILTER_FAILED_MESSAGE,
+            "output_filter_failed",
+            "api_error",
+        ),
+    };
+    let error = serde_json::json!({
+        "message": message,
+        "type": "output_filter_error",
+        "code": code,
+    });
+    let event = match format {
+        TerminalErrorFormat::Plain => return None,
+        TerminalErrorFormat::OpenAiChatSse => {
+            format!("\n\ndata: {}\n\n", serde_json::json!({ "error": error }))
+        }
+        TerminalErrorFormat::OpenAiResponsesSse => format!(
+            "\n\nevent: error\ndata: {}\n\n",
+            serde_json::json!({
+                "type": "error",
+                "code": code,
+                "message": message,
+                "param": null,
+                "error": error,
+            })
+        ),
+        TerminalErrorFormat::AnthropicSse => format!(
+            "\n\nevent: error\ndata: {}\n\n",
+            serde_json::json!({
+                "type": "error",
+                "error": {"type": anthropic_type, "message": message}
+            })
+        ),
+    };
+    Some(Bytes::from(event))
+}
+
+fn record_output_filter_failure(failure: &OutputFilterFailure, phase: &'static str) {
+    let outcome = failure.outcome_label();
+    // Filter bodies and error strings can contain the model output being filtered, so they stay
+    // at debug level.
+    match failure {
+        OutputFilterFailure::Denied {
+            agent,
+            status,
+            body,
+        } => {
+            warn!(
+                agent = %agent,
+                status = %status,
+                outcome,
+                phase,
+                "output filter denied the response; unfiltered bytes withheld"
+            );
+            debug!(agent = %agent, body = %body, "output filter denial body");
+        }
+        OutputFilterFailure::Failed { error: err } => {
+            error!(
+                outcome,
+                phase, "output filter chain failed; unfiltered bytes withheld"
+            );
+            debug!(error = %err, "output filter chain failure detail");
+        }
+    }
+    bs_metrics::record_output_filter_failure(outcome, phase);
+    let span = tracing::Span::current();
+    let otel_context = span.context();
+    let otel_span = otel_context.span();
+    otel_span.set_attribute(KeyValue::new(plano::OUTPUT_FILTER_OUTCOME, outcome));
+    otel_span.set_attribute(KeyValue::new(plano::OUTPUT_FILTER_PHASE, phase));
+    otel_span.set_status(opentelemetry::trace::Status::error(
+        "output filter refused the response",
+    ));
+}
+
+/// Cap on a plain (non-SSE) response held back until the output filter chain has approved all
+/// of it. A larger response is withheld rather than forwarded.
+const MAX_HELD_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Holds back the unfinished tail of an SSE body, so that what reaches the client always ends
+/// on an event boundary. If the stream is then cut off, the terminal error event is parsed on
+/// its own instead of being glued to half an event.
+struct SseEventBoundary {
+    tail: Vec<u8>,
+    max_tail: usize,
+}
+
+impl Default for SseEventBoundary {
+    fn default() -> Self {
+        Self {
+            tail: Vec::new(),
+            max_tail: MAX_HELD_OUTPUT_BYTES,
+        }
+    }
+}
+
+impl SseEventBoundary {
+    /// Adds `chunk` and returns everything up to and including the last complete event, or an
+    /// error once the unfinished tail exceeds its cap ([`MAX_HELD_OUTPUT_BYTES`]).
+    fn push(&mut self, chunk: Bytes) -> Result<Option<Bytes>, OutputFilterFailure> {
+        if self.tail.is_empty() {
+            return Ok(match last_event_end(&chunk, 0) {
+                Some(end) if end == chunk.len() => Some(chunk),
+                Some(end) => {
+                    self.tail.extend_from_slice(&chunk[end..]);
+                    Some(chunk.slice(..end))
+                }
+                None => {
+                    self.tail.extend_from_slice(&chunk);
+                    None
+                }
+            });
+        }
+        // The held tail has no blank line, so only the new bytes (and the two before them,
+        // which can start a `\n\r\n`) need scanning.
+        let scan_from = self.tail.len().saturating_sub(2);
+        self.tail.extend_from_slice(&chunk);
+        let Some(end) = last_event_end(&self.tail, scan_from) else {
+            if self.tail.len() > self.max_tail {
+                return Err(OutputFilterFailure::Failed {
+                    error: format!(
+                        "SSE event exceeds {MAX_HELD_OUTPUT_BYTES} bytes held for output filtering"
+                    ),
+                });
+            }
+            return Ok(None);
+        };
+        let rest = self.tail.split_off(end);
+        Ok(Some(Bytes::from(std::mem::replace(&mut self.tail, rest))))
+    }
+
+    /// The held tail, sent when the stream ends cleanly.
+    fn finish(self) -> Option<Bytes> {
+        (!self.tail.is_empty()).then(|| Bytes::from(self.tail))
+    }
+}
+
+/// The index just past the last blank line (`\n\n`, `\n\r\n`) in `buf[from..]`.
+fn last_event_end(buf: &[u8], from: usize) -> Option<usize> {
+    (from.max(1)..buf.len())
+        .rev()
+        .find(|&i| {
+            buf[i] == b'\n'
+                && (buf[i - 1] == b'\n' || (i >= 2 && buf[i - 1] == b'\r' && buf[i - 2] == b'\n'))
+        })
+        .map(|i| i + 1)
+}
+
+/// Streams the upstream response through the model listener's output filter chain, failing
+/// closed. Filters receive the raw response bytes and the request path (any API shape).
+/// Bytes the filter chain did not approve are never forwarded.
+///
+/// The returned future resolves once the response head can be decided, so a refusal before
+/// anything was sent becomes a real HTTP error (`Err`) instead of an already-committed `200`:
+/// - SSE responses: when the first complete event is approved and sent. A later refusal stops
+///   reading upstream, ends the stream with an error event (see [`TerminalErrorFormat`]) and
+///   closes it.
+/// - Plain responses: after the whole body is approved, since a client cannot use part of a
+///   JSON document. Any refusal is an `Err`.
+pub async fn create_streaming_response_with_output_filter<S, P>(
     mut byte_stream: S,
     mut inner_processor: P,
     output_chain: ResolvedFilterChain,
     request_headers: HeaderMap,
     request_path: String,
-) -> StreamingResponse
+    error_format: TerminalErrorFormat,
+) -> Result<StreamingResponse, OutputFilterFailure>
 where
     S: StreamExt<Item = Result<Bytes, reqwest::Error>> + Send + Unpin + 'static,
     P: StreamProcessor,
 {
     let (tx, rx) = mpsc::channel::<Bytes>(STREAM_BUFFER_SIZE);
+    let (head_tx, head_rx) = oneshot::channel::<Result<(), OutputFilterFailure>>();
     let current_span = tracing::Span::current();
 
     let processor_handle = tokio::spawn(
         async move {
+            // `Some` until the response head has been decided. Every path below resolves it.
+            let mut head_tx = Some(head_tx);
+            let hold_until_end = error_format == TerminalErrorFormat::Plain;
+            let mut held: Vec<Bytes> = Vec::new();
+            let mut held_len = 0usize;
+            let mut sse = SseEventBoundary::default();
+            let mut failure: Option<OutputFilterFailure> = None;
             let mut is_first_chunk = true;
             let mut pipeline_processor = PipelineProcessor::default();
             let chain = output_chain.to_agent_filter_chain("output_filter");
 
             while let Some(item) = byte_stream.next().await {
+                // Bytes may be held without being sent, so check for a gone client directly.
+                if tx.is_closed() {
+                    warn!("receiver dropped");
+                    break;
+                }
                 let chunk = match item {
                     Ok(chunk) => chunk,
                     Err(err) => {
@@ -714,8 +993,7 @@ where
                     is_first_chunk = false;
                 }
 
-                // Pass raw chunk bytes through the output filter chain
-                let processed_chunk = match pipeline_processor
+                let filtered = match pipeline_processor
                     .process_raw_filter_chain(
                         &chunk,
                         &chain,
@@ -726,42 +1004,96 @@ where
                     .await
                 {
                     Ok(filtered) => filtered,
-                    Err(PipelineError::ClientError {
-                        agent,
-                        status,
-                        body,
-                    }) => {
-                        warn!(
-                            agent = %agent,
-                            status = %status,
-                            body = %body,
-                            "output filter client error, passing through original chunk"
-                        );
-                        chunk
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "output filter error, passing through original chunk");
-                        chunk
+                    Err(err) => {
+                        failure = Some(err.into());
+                        break;
                     }
                 };
 
-                // Pass through inner processor for metrics/observability
-                match inner_processor.process_chunk(processed_chunk) {
-                    Ok(Some(final_chunk)) => {
-                        if tx.send(final_chunk).await.is_err() {
-                            warn!("receiver dropped");
-                            break;
-                        }
-                    }
+                let approved = match inner_processor.process_chunk(filtered) {
+                    Ok(Some(approved)) => approved,
                     Ok(None) => continue,
                     Err(err) => {
                         warn!("processor error: {}", err);
                         inner_processor.on_error(&err);
                         break;
                     }
+                };
+
+                if hold_until_end {
+                    held_len += approved.len();
+                    if held_len > MAX_HELD_OUTPUT_BYTES {
+                        failure = Some(OutputFilterFailure::Failed {
+                            error: format!(
+                                "response exceeds {MAX_HELD_OUTPUT_BYTES} bytes held for output filtering"
+                            ),
+                        });
+                        break;
+                    }
+                    held.push(approved);
+                } else {
+                    match sse.push(approved) {
+                        Ok(Some(ready)) => {
+                            // The head is committed with the first byte sent, so a refusal
+                            // before any complete event is still a real HTTP error.
+                            if let Some(head) = head_tx.take() {
+                                let _ = head.send(Ok(()));
+                            }
+                            if tx.send(ready).await.is_err() {
+                                warn!("receiver dropped");
+                                break;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(too_large) => {
+                            failure = Some(too_large);
+                            break;
+                        }
+                    }
                 }
             }
 
+            // Stop reading upstream first, so a refused response cancels the provider request
+            // instead of holding it open while the client is told.
+            drop(byte_stream);
+
+            match failure {
+                Some(failure) => match head_tx.take() {
+                    Some(head) => {
+                        record_output_filter_failure(
+                            &failure,
+                            metric_labels::OUTPUT_FILTER_PHASE_BEFORE_BODY,
+                        );
+                        let _ = head.send(Err(failure));
+                    }
+                    None => {
+                        record_output_filter_failure(
+                            &failure,
+                            metric_labels::OUTPUT_FILTER_PHASE_MID_STREAM,
+                        );
+                        // Straight to the client: usage and state processors must not see
+                        // synthetic bytes. The held partial event is dropped.
+                        if let Some(event) = terminal_error_event(error_format, &failure) {
+                            let _ = tx.send(event).await;
+                        }
+                    }
+                },
+                None => {
+                    // Clean end, or an upstream/processor error (handled as before this change).
+                    if let Some(head) = head_tx.take() {
+                        let _ = head.send(Ok(()));
+                    }
+                    for chunk in held {
+                        if tx.send(chunk).await.is_err() {
+                            warn!("receiver dropped");
+                            break;
+                        }
+                    }
+                    if let Some(tail) = sse.finish() {
+                        let _ = tx.send(tail).await;
+                    }
+                }
+            }
             inner_processor.on_complete();
             debug!("output filter streaming completed");
         }
@@ -771,9 +1103,19 @@ where
     let stream = ReceiverStream::new(rx).map(|chunk| Ok::<_, hyper::Error>(Frame::data(chunk)));
     let stream_body = BoxBody::new(StreamBody::new(stream));
 
-    StreamingResponse {
-        body: stream_body,
-        processor_handle,
+    match head_rx.await {
+        Ok(Ok(())) => Ok(StreamingResponse {
+            body: stream_body,
+            processor_handle,
+        }),
+        Ok(Err(failure)) => Err(failure),
+        Err(_) => {
+            let failure = OutputFilterFailure::Failed {
+                error: "output filter task ended before deciding the response head".to_string(),
+            };
+            record_output_filter_failure(&failure, metric_labels::OUTPUT_FILTER_PHASE_BEFORE_BODY);
+            Err(failure)
+        }
     }
 }
 
@@ -840,5 +1182,614 @@ data: [DONE]
     #[test]
     fn no_usage_in_body_returns_default() {
         assert!(extract_usage_from_bytes(br#"{"ok":true}"#).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod output_filter_tests {
+    use super::*;
+    use common::configuration::Agent;
+    use http_body_util::BodyExt;
+    use mockito::Server;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const CHAT_PATH: &str = "/v1/chat/completions";
+    const MESSAGES_PATH: &str = "/v1/messages";
+    const RESPONSES_PATH: &str = "/v1/responses";
+
+    struct PassThrough;
+
+    impl StreamProcessor for PassThrough {
+        fn process_chunk(&mut self, chunk: Bytes) -> Result<Option<Bytes>, String> {
+            Ok(Some(chunk))
+        }
+    }
+
+    /// Records every chunk it is given and whether it saw an error.
+    #[derive(Clone, Default)]
+    struct Recorder {
+        seen: Arc<Mutex<Vec<Bytes>>>,
+        errors: Arc<AtomicUsize>,
+    }
+
+    impl StreamProcessor for Recorder {
+        fn process_chunk(&mut self, chunk: Bytes) -> Result<Option<Bytes>, String> {
+            self.seen.lock().unwrap().push(chunk.clone());
+            Ok(Some(chunk))
+        }
+        fn on_error(&mut self, _error: &str) {
+            self.errors.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct Panics;
+
+    impl StreamProcessor for Panics {
+        fn process_chunk(&mut self, _chunk: Bytes) -> Result<Option<Bytes>, String> {
+            panic!("inner processor bug");
+        }
+    }
+
+    fn chain_with(agent_type: Option<&str>, url: String) -> ResolvedFilterChain {
+        let agent = Agent {
+            id: "output_redactor".to_string(),
+            transport: None,
+            tool: None,
+            url,
+            agent_type: agent_type.map(str::to_string),
+        };
+        ResolvedFilterChain {
+            filter_ids: vec![agent.id.clone()],
+            agents: HashMap::from([(agent.id.clone(), agent)]),
+        }
+    }
+
+    /// An upstream that counts how many chunks have been pulled from it.
+    fn upstream(
+        chunks: &[&'static str],
+        pulled: Arc<AtomicUsize>,
+    ) -> impl StreamExt<Item = Result<Bytes, reqwest::Error>> + Send + Unpin + 'static {
+        let items: Vec<Result<Bytes, reqwest::Error>> = chunks
+            .iter()
+            .map(|c| Ok(Bytes::from_static(c.as_bytes())))
+            .collect();
+        tokio_stream::iter(items).map(move |item| {
+            pulled.fetch_add(1, Ordering::SeqCst);
+            item
+        })
+    }
+
+    async fn run_with<P: StreamProcessor>(
+        processor: P,
+        chain: ResolvedFilterChain,
+        chunks: &[&'static str],
+        request_path: &str,
+        format: TerminalErrorFormat,
+    ) -> (Result<Bytes, OutputFilterFailure>, usize) {
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let result = create_streaming_response_with_output_filter(
+            upstream(chunks, pulled.clone()),
+            processor,
+            chain,
+            HeaderMap::new(),
+            request_path.to_string(),
+            format,
+        )
+        .await;
+        let body = match result {
+            Ok(response) => {
+                let body = response.body.collect().await.unwrap().to_bytes();
+                response.processor_handle.await.unwrap();
+                Ok(body)
+            }
+            Err(failure) => Err(failure),
+        };
+        (body, pulled.load(Ordering::SeqCst))
+    }
+
+    async fn run(
+        filter_url: String,
+        chunks: &[&'static str],
+        request_path: &str,
+        format: TerminalErrorFormat,
+    ) -> (Result<Bytes, OutputFilterFailure>, usize) {
+        run_with(
+            PassThrough,
+            chain_with(Some("http"), filter_url),
+            chunks,
+            request_path,
+            format,
+        )
+        .await
+    }
+
+    /// Mocks the filter so that `chunk` is answered with `status` and `body`.
+    async fn mock_chunk(
+        server: &mut mockito::ServerGuard,
+        path: &str,
+        chunk: &'static str,
+        status: usize,
+        body: &'static str,
+    ) -> mockito::Mock {
+        server
+            .mock("POST", path)
+            .match_body(chunk)
+            .with_status(status)
+            .with_body(body)
+            .create_async()
+            .await
+    }
+
+    fn closed_port_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// Splits an SSE body into its single terminal event's JSON data, after `prefix`.
+    fn terminal_event_json(body: &str, prefix: &str, event_line: &str) -> serde_json::Value {
+        let data = body
+            .strip_prefix(prefix)
+            .and_then(|e| e.strip_prefix("\n\n"))
+            .and_then(|e| e.strip_prefix(event_line))
+            .and_then(|e| e.strip_prefix("data: "))
+            .and_then(|e| e.strip_suffix("\n\n"))
+            .unwrap_or_else(|| panic!("expected one terminal event after {prefix:?}: {body:?}"));
+        serde_json::from_str(data).unwrap()
+    }
+
+    #[tokio::test]
+    async fn approved_plain_body_is_forwarded_filtered() {
+        let mut server = Server::new_async().await;
+        mock_chunk(&mut server, CHAT_PATH, "one ", 200, "ONE ").await;
+        mock_chunk(&mut server, CHAT_PATH, "two", 200, "TWO").await;
+
+        let (body, pulled) = run(
+            server.url(),
+            &["one ", "two"],
+            CHAT_PATH,
+            TerminalErrorFormat::Plain,
+        )
+        .await;
+
+        assert_eq!(body.unwrap(), Bytes::from_static(b"ONE TWO"));
+        assert_eq!(pulled, 2);
+    }
+
+    #[tokio::test]
+    async fn approved_sse_stream_is_forwarded_filtered() {
+        let mut server = Server::new_async().await;
+        mock_chunk(
+            &mut server,
+            CHAT_PATH,
+            "data: 1\n\nda",
+            200,
+            "data: one\n\nda",
+        )
+        .await;
+        mock_chunk(&mut server, CHAT_PATH, "ta: 2\n\n", 200, "ta: two\n\n").await;
+
+        let (body, _) = run(
+            server.url(),
+            &["data: 1\n\nda", "ta: 2\n\n"],
+            CHAT_PATH,
+            TerminalErrorFormat::OpenAiChatSse,
+        )
+        .await;
+
+        assert_eq!(
+            body.unwrap(),
+            Bytes::from_static(b"data: one\n\ndata: two\n\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn first_chunk_server_error_rejects_before_body() {
+        let mut server = Server::new_async().await;
+        mock_chunk(
+            &mut server,
+            CHAT_PATH,
+            "SECRET_TOKEN",
+            500,
+            "Traceback: SECRET_TOKEN",
+        )
+        .await;
+
+        let (body, pulled) = run(
+            server.url(),
+            &["SECRET_TOKEN", "more", "and more"],
+            CHAT_PATH,
+            TerminalErrorFormat::OpenAiChatSse,
+        )
+        .await;
+
+        assert!(matches!(body, Err(OutputFilterFailure::Failed { .. })));
+        assert_eq!(
+            pulled, 1,
+            "upstream must not be read past the refused chunk"
+        );
+    }
+
+    #[tokio::test]
+    async fn first_chunk_denial_rejects_with_filter_status() {
+        let mut server = Server::new_async().await;
+        mock_chunk(
+            &mut server,
+            CHAT_PATH,
+            "data: SECRET_TOKEN\n\n",
+            403,
+            "blocked",
+        )
+        .await;
+
+        let (body, _) = run(
+            server.url(),
+            &["data: SECRET_TOKEN\n\n"],
+            CHAT_PATH,
+            TerminalErrorFormat::OpenAiChatSse,
+        )
+        .await;
+
+        assert_eq!(
+            body,
+            Err(OutputFilterFailure::Denied {
+                agent: "output_redactor".to_string(),
+                status: 403,
+                body: "blocked".to_string(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn unreachable_filter_rejects_before_body() {
+        let (body, pulled) = run(
+            closed_port_url(),
+            &["data: SECRET_TOKEN\n\n", "more"],
+            CHAT_PATH,
+            TerminalErrorFormat::OpenAiChatSse,
+        )
+        .await;
+
+        assert!(matches!(body, Err(OutputFilterFailure::Failed { .. })));
+        assert_eq!(pulled, 1);
+    }
+
+    #[tokio::test]
+    async fn mcp_output_filter_refuses_sse_chunks() {
+        // MCP filters parse each chunk as JSON, which an SSE event is not. That used to pass the
+        // chunk through unfiltered; it must now refuse the response.
+        let (body, _) = run_with(
+            PassThrough,
+            chain_with(None, closed_port_url()),
+            &["data: {\"SECRET_TOKEN\":1}\n\n"],
+            CHAT_PATH,
+            TerminalErrorFormat::OpenAiChatSse,
+        )
+        .await;
+
+        assert!(matches!(body, Err(OutputFilterFailure::Failed { .. })));
+    }
+
+    #[tokio::test]
+    async fn plain_body_refused_after_first_chunk_is_still_an_http_error() {
+        let mut server = Server::new_async().await;
+        mock_chunk(&mut server, CHAT_PATH, "{\"a\":", 200, "{\"a\":").await;
+        mock_chunk(
+            &mut server,
+            CHAT_PATH,
+            "\"SECRET_TOKEN\"}",
+            422,
+            "input: SECRET_TOKEN",
+        )
+        .await;
+
+        let (body, pulled) = run(
+            server.url(),
+            &["{\"a\":", "\"SECRET_TOKEN\"}", "tail"],
+            CHAT_PATH,
+            TerminalErrorFormat::Plain,
+        )
+        .await;
+
+        assert!(matches!(
+            body,
+            Err(OutputFilterFailure::Denied { status: 422, .. })
+        ));
+        assert_eq!(pulled, 2);
+    }
+
+    #[tokio::test]
+    async fn mid_stream_denial_ends_openai_chat_stream_with_error_event() {
+        let mut server = Server::new_async().await;
+        let first = "data: {\"n\":1}\n\n";
+        mock_chunk(&mut server, CHAT_PATH, first, 200, first).await;
+        mock_chunk(
+            &mut server,
+            CHAT_PATH,
+            "data: SECRET_TOKEN\n\n",
+            403,
+            "found SECRET_TOKEN",
+        )
+        .await;
+
+        let (body, pulled) = run(
+            server.url(),
+            &[first, "data: SECRET_TOKEN\n\n", "data: {\"n\":3}\n\n"],
+            CHAT_PATH,
+            TerminalErrorFormat::OpenAiChatSse,
+        )
+        .await;
+
+        let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        let json = terminal_event_json(&body, first, "");
+        assert_eq!(json["error"]["message"], OUTPUT_FILTER_DENIED_MESSAGE);
+        assert_eq!(json["error"]["type"], "output_filter_error");
+        assert_eq!(json["error"]["code"], "output_filter_denied");
+        assert!(
+            !body.contains("SECRET_TOKEN"),
+            "denial body must not be echoed"
+        );
+        assert!(!body.contains("\"n\":3"));
+        assert_eq!(
+            pulled, 2,
+            "upstream must not be read past the refused chunk"
+        );
+    }
+
+    #[tokio::test]
+    async fn mid_stream_failure_ends_anthropic_stream_with_error_event() {
+        let mut server = Server::new_async().await;
+        let first = "event: message_start\ndata: {}\n\n";
+        mock_chunk(&mut server, MESSAGES_PATH, first, 200, first).await;
+        mock_chunk(
+            &mut server,
+            MESSAGES_PATH,
+            "data: SECRET_TOKEN\n\n",
+            500,
+            "Traceback: SECRET_TOKEN",
+        )
+        .await;
+
+        let (body, _) = run(
+            server.url(),
+            &[first, "data: SECRET_TOKEN\n\n"],
+            MESSAGES_PATH,
+            TerminalErrorFormat::AnthropicSse,
+        )
+        .await;
+
+        let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        let json = terminal_event_json(&body, first, "event: error\n");
+        assert_eq!(json["type"], "error");
+        assert_eq!(json["error"]["type"], "api_error");
+        assert_eq!(json["error"]["message"], OUTPUT_FILTER_FAILED_MESSAGE);
+        assert!(!body.contains("SECRET_TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn mid_stream_refusal_drops_the_held_partial_event() {
+        let mut server = Server::new_async().await;
+        // The first chunk ends half-way through an event; only the complete event is sent.
+        mock_chunk(
+            &mut server,
+            CHAT_PATH,
+            "data: 1\n\ndata: par",
+            200,
+            "data: 1\n\ndata: par",
+        )
+        .await;
+        mock_chunk(&mut server, CHAT_PATH, "tial SECRET_TOKEN\n\n", 403, "").await;
+
+        let (body, _) = run(
+            server.url(),
+            &["data: 1\n\ndata: par", "tial SECRET_TOKEN\n\n"],
+            CHAT_PATH,
+            TerminalErrorFormat::OpenAiChatSse,
+        )
+        .await;
+
+        let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        let json = terminal_event_json(&body, "data: 1\n\n", "");
+        assert_eq!(json["error"]["code"], "output_filter_denied");
+        assert!(!body.contains("par"));
+    }
+
+    #[tokio::test]
+    async fn inner_processor_never_sees_refused_or_synthetic_bytes() {
+        let mut server = Server::new_async().await;
+        let first = "data: {\"n\":1}\n\n";
+        mock_chunk(&mut server, CHAT_PATH, first, 200, first).await;
+        mock_chunk(&mut server, CHAT_PATH, "data: SECRET_TOKEN\n\n", 403, "").await;
+        let recorder = Recorder::default();
+
+        let (body, _) = run_with(
+            recorder.clone(),
+            chain_with(Some("http"), server.url()),
+            &[first, "data: SECRET_TOKEN\n\n"],
+            CHAT_PATH,
+            TerminalErrorFormat::OpenAiChatSse,
+        )
+        .await;
+
+        assert!(body.unwrap().len() > first.len(), "terminal event was sent");
+        assert_eq!(
+            *recorder.seen.lock().unwrap(),
+            vec![Bytes::from_static(first.as_bytes())]
+        );
+        assert_eq!(
+            recorder.errors.load(Ordering::SeqCst),
+            0,
+            "a filter refusal is not an upstream stream error"
+        );
+    }
+
+    #[tokio::test]
+    async fn panicking_inner_processor_fails_closed() {
+        let mut server = Server::new_async().await;
+        mock_chunk(&mut server, CHAT_PATH, "SECRET_TOKEN", 200, "SECRET_TOKEN").await;
+
+        let (body, _) = run_with(
+            Panics,
+            chain_with(Some("http"), server.url()),
+            &["SECRET_TOKEN"],
+            CHAT_PATH,
+            TerminalErrorFormat::Plain,
+        )
+        .await;
+
+        assert!(matches!(body, Err(OutputFilterFailure::Failed { .. })));
+    }
+
+    #[tokio::test]
+    async fn empty_upstream_proceeds() {
+        let (body, pulled) = run(
+            closed_port_url(),
+            &[],
+            CHAT_PATH,
+            TerminalErrorFormat::OpenAiChatSse,
+        )
+        .await;
+
+        assert_eq!(body.unwrap(), Bytes::new());
+        assert_eq!(pulled, 0);
+    }
+
+    #[test]
+    fn terminal_error_format_selection() {
+        use TerminalErrorFormat::*;
+        let sse = Some("text/event-stream");
+        assert_eq!(
+            TerminalErrorFormat::for_response(sse, false, MESSAGES_PATH),
+            AnthropicSse
+        );
+        assert_eq!(
+            TerminalErrorFormat::for_response(sse, false, CHAT_PATH),
+            OpenAiChatSse
+        );
+        assert_eq!(
+            TerminalErrorFormat::for_response(sse, false, RESPONSES_PATH),
+            OpenAiResponsesSse
+        );
+        assert_eq!(
+            TerminalErrorFormat::for_response(
+                Some("Text/Event-Stream; charset=utf-8"),
+                false,
+                CHAT_PATH
+            ),
+            OpenAiChatSse
+        );
+        // Translated streams keep the provider's content type.
+        assert_eq!(
+            TerminalErrorFormat::for_response(
+                Some("application/vnd.amazon.eventstream"),
+                true,
+                MESSAGES_PATH
+            ),
+            AnthropicSse
+        );
+        assert_eq!(
+            TerminalErrorFormat::for_response(Some("application/json"), false, CHAT_PATH),
+            Plain
+        );
+        assert_eq!(
+            TerminalErrorFormat::for_response(None, false, MESSAGES_PATH),
+            Plain
+        );
+    }
+
+    #[test]
+    fn terminal_error_events_never_carry_filter_text() {
+        let denied = OutputFilterFailure::Denied {
+            agent: "guard".to_string(),
+            status: 400,
+            body: "input_value='SECRET_TOKEN'".to_string(),
+        };
+        let failed = OutputFilterFailure::Failed {
+            error: "Server error: SECRET_TOKEN".to_string(),
+        };
+        for failure in [&denied, &failed] {
+            for format in [
+                TerminalErrorFormat::OpenAiChatSse,
+                TerminalErrorFormat::OpenAiResponsesSse,
+                TerminalErrorFormat::AnthropicSse,
+            ] {
+                let event = terminal_error_event(format, failure).unwrap();
+                let event = std::str::from_utf8(&event).unwrap();
+                assert!(!event.contains("SECRET_TOKEN"));
+                assert_eq!(event.lines().filter(|l| l.starts_with("data: ")).count(), 1);
+            }
+            assert!(terminal_error_event(TerminalErrorFormat::Plain, failure).is_none());
+        }
+    }
+
+    #[test]
+    fn responses_error_event_is_typed_and_carries_an_error_object() {
+        let failed = OutputFilterFailure::Failed {
+            error: String::new(),
+        };
+        let event = terminal_error_event(TerminalErrorFormat::OpenAiResponsesSse, &failed).unwrap();
+        let event = std::str::from_utf8(&event).unwrap();
+        let json = terminal_event_json(event, "", "event: error\n");
+        assert_eq!(json["type"], "error");
+        assert_eq!(json["code"], "output_filter_failed");
+        assert_eq!(json["error"]["code"], "output_filter_failed");
+    }
+
+    #[test]
+    fn sse_event_boundary_holds_back_partial_events() {
+        let mut sse = SseEventBoundary::default();
+        let mut push = |b: &'static [u8]| sse.push(Bytes::from_static(b)).unwrap();
+        assert_eq!(
+            push(b"data: a\n\n"),
+            Some(Bytes::from_static(b"data: a\n\n"))
+        );
+        assert_eq!(
+            push(b"data: b\n\ndata: c"),
+            Some(Bytes::from_static(b"data: b\n\n"))
+        );
+        assert_eq!(push(b" more\r"), None);
+        // A blank line split across pushes is still found.
+        assert_eq!(
+            push(b"\n\r\nda"),
+            Some(Bytes::from_static(b"data: c more\r\n\r\n"))
+        );
+        assert_eq!(sse.finish(), Some(Bytes::from_static(b"da")));
+        assert_eq!(SseEventBoundary::default().finish(), None);
+    }
+
+    #[test]
+    fn sse_event_boundary_refuses_an_oversized_unfinished_event() {
+        let mut sse = SseEventBoundary {
+            tail: Vec::new(),
+            max_tail: 8,
+        };
+        assert_eq!(sse.push(Bytes::from_static(b"data: ")).unwrap(), None);
+        assert!(matches!(
+            sse.push(Bytes::from_static(b"no blank line")),
+            Err(OutputFilterFailure::Failed { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn sse_refusal_before_the_first_complete_event_is_an_http_error() {
+        let mut server = Server::new_async().await;
+        mock_chunk(&mut server, CHAT_PATH, "data: {\"par", 200, "data: {\"par").await;
+        mock_chunk(&mut server, CHAT_PATH, "tial\":1}\n\n", 403, "").await;
+
+        let (body, _) = run(
+            server.url(),
+            &["data: {\"par", "tial\":1}\n\n"],
+            CHAT_PATH,
+            TerminalErrorFormat::OpenAiChatSse,
+        )
+        .await;
+
+        assert!(matches!(
+            body,
+            Err(OutputFilterFailure::Denied { status: 403, .. })
+        ));
     }
 }

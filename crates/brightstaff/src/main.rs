@@ -156,6 +156,14 @@ async fn init_app_state(
         )
         .map_err(|e| format!("failed to resolve model listener output filters: {e}"))?,
     });
+    for id in non_http_filter_ids(filter_pipeline.output.as_ref()) {
+        warn!(
+            filter = %id,
+            "output filter is not `type: http`: MCP filters parse each raw response chunk as JSON, \
+             so streamed and multi-chunk responses will be refused (output filters fail closed); \
+             set `type: http` on this filter"
+        );
+    }
 
     let overrides = config.overrides.clone().unwrap_or_default();
 
@@ -446,6 +454,25 @@ fn resolve_filter_chain(
     }))
 }
 
+/// Filters in `chain` that don't use the raw-bytes `http` type. Output filters get raw response
+/// chunks (SSE events, pieces of a JSON body), which only `http` filters accept.
+fn non_http_filter_ids(chain: Option<&ResolvedFilterChain>) -> Vec<String> {
+    let Some(chain) = chain else {
+        return Vec::new();
+    };
+    chain
+        .filter_ids
+        .iter()
+        .filter(|id| {
+            chain
+                .agents
+                .get(*id)
+                .is_some_and(|agent| agent.agent_type.as_deref().unwrap_or("mcp") != "http")
+        })
+        .cloned()
+        .collect()
+}
+
 /// Initialize the conversation state storage backend (if configured).
 async fn init_state_storage(
     config: &Configuration,
@@ -701,6 +728,29 @@ mod tests {
             url: "http://localhost:10500".to_string(),
             agent_type: Some("http".to_string()),
         }
+    }
+
+    #[test]
+    fn non_http_filter_ids_flags_mcp_and_untyped_filters() {
+        let http = test_agent("http_guard");
+        let mut mcp = test_agent("mcp_guard");
+        mcp.agent_type = Some("mcp".to_string());
+        let mut untyped = test_agent("untyped_guard");
+        untyped.agent_type = None;
+        let chain = ResolvedFilterChain {
+            filter_ids: vec![http.id.clone(), mcp.id.clone(), untyped.id.clone()],
+            agents: HashMap::from([
+                (http.id.clone(), http),
+                (mcp.id.clone(), mcp),
+                (untyped.id.clone(), untyped),
+            ]),
+        };
+
+        assert_eq!(
+            non_http_filter_ids(Some(&chain)),
+            vec!["mcp_guard".to_string(), "untyped_guard".to_string()]
+        );
+        assert!(non_http_filter_ids(None).is_empty());
     }
 
     #[test]

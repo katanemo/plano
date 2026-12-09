@@ -16,6 +16,9 @@ filters:
     # type: mcp (default)
     # transport: streamable-http (default)
     # tool: input_guards (default - same as filter id)
+  - id: output_guards # Example filter for LLM responses
+    url: http://localhost:10501
+    type: http # output filters get raw response bytes (SSE events, pieces of JSON), so use http
 
 # LLM provider configurations with API keys and model routing
 model_providers:
@@ -127,8 +130,8 @@ listeners:
     max_retries: 3        # Number of retries on upstream failure
     input_filters:        # Filters applied before forwarding to LLM
       - input_guards
-    output_filters:       # Filters applied to LLM responses before returning to client
-      - input_guards
+    output_filters:       # Filters applied to LLM responses before returning to client (fail closed)
+      - output_guards
 
   # Prompt listener for function calling (for prompt_targets)
   - type: prompt

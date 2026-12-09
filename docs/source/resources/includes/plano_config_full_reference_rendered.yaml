@@ -20,6 +20,10 @@ endpoints:
   mistral_local:
     endpoint: 127.0.0.1
     port: 8001
+  output_guards:
+    endpoint: localhost
+    port: 10501
+    protocol: http
   secure_service:
     endpoint: api.example.com
     http_host: api.example.com
@@ -32,6 +36,9 @@ endpoints:
 filters:
 - id: input_guards
   url: http://localhost:10500
+- id: output_guards
+  type: http
+  url: http://localhost:10501
 listeners:
 - address: 0.0.0.0
   agents:
@@ -102,7 +109,7 @@ listeners:
     provider_interface: moonshotai
   name: model_1
   output_filters:
-  - input_guards
+  - output_guards
   port: 12000
   timeout: 30s
   type: model
