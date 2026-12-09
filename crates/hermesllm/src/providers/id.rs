@@ -772,7 +772,10 @@ mod tests {
 
         let mut models = ProviderId::Minimax.models();
         models.sort();
-        assert_eq!(models, vec!["MiniMax-M3", "MiniMax-M3.1-Flash"]);
+        assert_eq!(
+            models,
+            vec!["MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M4"]
+        );
         for model in &models {
             assert!(
                 !model.contains('/'),
