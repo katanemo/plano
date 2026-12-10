@@ -38,7 +38,7 @@ use crate::state::{
 };
 use crate::streaming::{
     create_streaming_response, create_streaming_response_with_output_filter, truncate_message,
-    LlmMetricsCtx, ObservableStreamProcessor, OutputFilterFailure, SessionUpdateCtx,
+    LlmMetricsCtx, ObservableStreamProcessor, OutputFilterFailure, OutputRefusal, SessionUpdateCtx,
     StreamProcessor, TerminalErrorFormat, OUTPUT_FILTER_DENIED_MESSAGE,
 };
 use crate::tracing::{
@@ -1023,16 +1023,17 @@ async fn send_upstream(
         .await
         {
             Ok(streaming_response) => streaming_response,
-            Err(failure) => {
-                let error_response = output_filter_error_response(&failure);
+            Err(refusal) => {
+                let error_response = output_refusal_response(&refusal);
                 get_active_span(|span| {
                     span.set_attribute(opentelemetry::KeyValue::new(
                         crate::tracing::http::STATUS_CODE,
                         error_response.status().as_u16() as i64,
                     ));
-                    span.set_status(opentelemetry::trace::Status::error(
-                        "output filter refused the response",
-                    ));
+                    span.set_status(opentelemetry::trace::Status::error(match refusal {
+                        OutputRefusal::Filter(_) => "output filter refused the response",
+                        OutputRefusal::UpstreamIncomplete => "upstream response incomplete",
+                    }));
                 });
                 return Ok(error_response);
             }
@@ -1076,6 +1077,26 @@ fn filter_chain_denied_response(
         hyper::header::HeaderValue::from_static("application/json"),
     );
     error_response
+}
+
+/// The response sent instead of the upstream one when it cannot be delivered with output filters.
+fn output_refusal_response(refusal: &OutputRefusal) -> Response<BoxBody<Bytes, hyper::Error>> {
+    match refusal {
+        OutputRefusal::Filter(failure) => output_filter_error_response(failure),
+        OutputRefusal::UpstreamIncomplete => {
+            let error_json = serde_json::json!({
+                "error": "UpstreamError",
+                "message": "upstream response ended before it was complete"
+            });
+            let mut error_response = Response::new(full(error_json.to_string()));
+            *error_response.status_mut() = StatusCode::BAD_GATEWAY;
+            error_response.headers_mut().insert(
+                hyper::header::CONTENT_TYPE,
+                hyper::header::HeaderValue::from_static("application/json"),
+            );
+            error_response
+        }
+    }
 }
 
 /// The response sent instead of the upstream one when the output filter chain refuses it before

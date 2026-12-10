@@ -109,21 +109,26 @@ returns 4xx, returns 5xx, or cannot be reached, the response it was given is nev
 the client.
 
 * Non-streaming responses are delivered only after the whole body has passed the output filters.
-  If a filter refuses any part of it, the caller gets an HTTP error instead: the filter's 4xx with
-  the same ``FilterChainError`` JSON shape as an input-filter rejection (with a fixed
-  ``agent_response`` and ``x-should-retry: false``), or HTTP 500 for any other failure. The same
-  applies when a streaming response is refused before its first complete event.
-* If a filter refuses a later chunk of a streaming response, Plano stops reading from the provider
+  If a filter refuses it, the caller gets an HTTP error instead: the filter's 4xx with the same
+  ``FilterChainError`` JSON shape as an input-filter rejection (with a fixed ``agent_response``
+  and ``x-should-retry: false``), or HTTP 500 for any other failure. The same applies when a
+  streaming response is refused before its first complete event. If the provider response breaks
+  off before any of it is sent, the caller gets HTTP 502.
+* If a filter refuses a later event of a streaming response, Plano stops reading from the provider
   and ends the stream with an error event in the client API's format: an ``error`` object for the
   OpenAI APIs, or ``event: error`` for Anthropic Messages. SDKs raise this as an error instead of
   treating the response as complete.
 * Plano never echoes an output filter's error body or failure details to the caller. They can
   contain the model output that was being filtered, for example a framework validation error that
   quotes its input. They are logged at debug level.
-* Output filters receive raw network chunks of the response, which may hold several or partial
-  SSE events, or a piece of a JSON body. They must use ``type: http``: an MCP filter parses each
-  chunk as JSON and will refuse streamed responses. Plano logs a warning at startup when an
-  output filter is not an ``http`` filter.
+* Output filters see whole units, however the provider response was split on the wire: the
+  whole body of a non-streaming response (up to 64 MiB, so the filter must accept bodies of that
+  size), and one or more complete SSE events at a time of a streaming response. A value split
+  across two events is still seen in two calls. Return complete events too, each ending in a
+  blank line, or drop them by returning an empty body.
+* Use ``type: http`` for output filters. An MCP filter parses its input as JSON, so it refuses
+  streaming responses (SSE). Plano logs a warning at startup when an output filter is not an
+  ``http`` filter.
 * Output filters receive the provider response uncompressed. Plano compresses the final response
   for the client as usual.
 

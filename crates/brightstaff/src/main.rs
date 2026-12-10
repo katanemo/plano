@@ -159,9 +159,9 @@ async fn init_app_state(
     for id in non_http_filter_ids(filter_pipeline.output.as_ref()) {
         warn!(
             filter = %id,
-            "output filter is not `type: http`: MCP filters parse each raw response chunk as JSON, \
-             so streamed and multi-chunk responses will be refused (output filters fail closed); \
-             set `type: http` on this filter"
+            "output filter is not `type: http`: MCP filters parse their input as JSON, so streamed \
+             (SSE) responses will be refused (output filters fail closed); set `type: http` on \
+             this filter"
         );
     }
 
@@ -454,8 +454,8 @@ fn resolve_filter_chain(
     }))
 }
 
-/// Filters in `chain` that don't use the raw-bytes `http` type. Output filters get raw response
-/// chunks (SSE events, pieces of a JSON body), which only `http` filters accept.
+/// Filters in `chain` that don't use the raw-bytes `http` type. Output filters of streamed
+/// responses get SSE events, which only `http` filters accept.
 fn non_http_filter_ids(chain: Option<&ResolvedFilterChain>) -> Vec<String> {
     let Some(chain) = chain else {
         return Vec::new();

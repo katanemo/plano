@@ -18,7 +18,7 @@ filters:
     # tool: input_guards (default - same as filter id)
   - id: output_guards # Example filter for LLM responses
     url: http://localhost:10501
-    type: http # output filters get raw response bytes (SSE events, pieces of JSON), so use http
+    type: http # output filters of streamed responses get SSE events, so use http
 
 # LLM provider configurations with API keys and model routing
 model_providers:
