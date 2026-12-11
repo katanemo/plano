@@ -678,15 +678,20 @@ where
 
 /// Why a model-listener output filter chain refused a chunk. Every variant fails closed: the
 /// chunk that was refused, and everything after it, never reaches the client.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Display` leaves out the filter's body and the error detail, which can contain the model
+/// output being filtered; they are only in the fields (and `Debug`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OutputFilterFailure {
     /// A filter answered 4xx: a deliberate policy denial.
+    #[error("output filter '{agent}' denied the response (HTTP {status})")]
     Denied {
         agent: String,
         status: u16,
         body: String,
     },
     /// Anything else: 5xx, transport error or timeout, unknown agent, parse error.
+    #[error("output filter chain failed")]
     Failed { error: String },
 }
 
@@ -710,19 +715,15 @@ impl From<PipelineError> for OutputFilterFailure {
 }
 
 /// Why a response with output filters was answered with an HTTP error instead of being sent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OutputRefusal {
     /// The output filter chain refused it.
-    Filter(OutputFilterFailure),
+    #[error(transparent)]
+    Filter(#[from] OutputFilterFailure),
     /// The upstream response broke off before any of it could be sent. Its partial body is
     /// neither filtered nor sent.
+    #[error("upstream response ended before it was complete")]
     UpstreamIncomplete,
-}
-
-impl From<OutputFilterFailure> for OutputRefusal {
-    fn from(failure: OutputFilterFailure) -> Self {
-        Self::Filter(failure)
-    }
 }
 
 impl OutputFilterFailure {
@@ -897,11 +898,12 @@ impl Default for SseEventBoundary {
 }
 
 impl SseEventBoundary {
-    /// Adds `chunk` and returns everything up to and including the last complete event, or an
-    /// error once the unfinished tail exceeds its cap ([`MAX_HELD_OUTPUT_BYTES`]).
+    /// Adds `chunk` and returns everything up to and including the last complete event. Errors
+    /// once the complete events or the unfinished tail exceed the cap ([`MAX_HELD_OUTPUT_BYTES`]),
+    /// so the tail [`finish`](Self::finish) returns is always within it.
     fn push(&mut self, chunk: Bytes) -> Result<Option<Bytes>, OutputFilterFailure> {
-        if self.tail.is_empty() {
-            return Ok(match last_event_end(&chunk, 0) {
+        let ready = if self.tail.is_empty() {
+            match last_event_end(&chunk, 0) {
                 Some(end) if end == chunk.len() => Some(chunk),
                 Some(end) => {
                     self.tail.extend_from_slice(&chunk[end..]);
@@ -911,25 +913,27 @@ impl SseEventBoundary {
                     self.tail.extend_from_slice(&chunk);
                     None
                 }
+            }
+        } else {
+            // The held tail has no blank line, so only the new bytes (and the two before them,
+            // which can start a `\n\r\n`) need scanning.
+            let scan_from = self.tail.len().saturating_sub(2);
+            self.tail.extend_from_slice(&chunk);
+            last_event_end(&self.tail, scan_from).map(|end| {
+                let rest = self.tail.split_off(end);
+                Bytes::from(std::mem::replace(&mut self.tail, rest))
+            })
+        };
+        let largest = ready.as_ref().map_or(0, Bytes::len).max(self.tail.len());
+        if largest > self.max_tail {
+            return Err(OutputFilterFailure::Failed {
+                error: format!(
+                    "SSE event exceeds {} bytes held for output filtering",
+                    self.max_tail
+                ),
             });
         }
-        // The held tail has no blank line, so only the new bytes (and the two before them,
-        // which can start a `\n\r\n`) need scanning.
-        let scan_from = self.tail.len().saturating_sub(2);
-        self.tail.extend_from_slice(&chunk);
-        let Some(end) = last_event_end(&self.tail, scan_from) else {
-            if self.tail.len() > self.max_tail {
-                return Err(OutputFilterFailure::Failed {
-                    error: format!(
-                        "SSE event exceeds {} bytes held for output filtering",
-                        self.max_tail
-                    ),
-                });
-            }
-            return Ok(None);
-        };
-        let rest = self.tail.split_off(end);
-        Ok(Some(Bytes::from(std::mem::replace(&mut self.tail, rest))))
+        Ok(ready)
     }
 
     /// The held tail, sent when the stream ends cleanly.
@@ -986,8 +990,12 @@ impl FilterStage {
             Ok(approved) => approved,
             Err(err) => return Step::Refused(err.into()),
         };
+        // The filter dropped this piece: nothing reaches the client, so nothing is counted.
+        if approved.is_empty() {
+            return Step::Continue;
+        }
         let out = match inner.process_chunk(approved) {
-            // Nothing to send (e.g. the filter dropped the event): the head stays undecided.
+            // The inner processor withheld it: nothing to send, so the head stays undecided.
             Ok(Some(out)) if !out.is_empty() => out,
             Ok(_) => return Step::Continue,
             Err(err) => {
@@ -2039,6 +2047,87 @@ mod output_filter_tests {
             sse.push(Bytes::from_static(b"no blank line")),
             Err(OutputFilterFailure::Failed { .. })
         ));
+    }
+
+    fn capped(max_tail: usize) -> SseEventBoundary {
+        SseEventBoundary {
+            tail: Vec::new(),
+            max_tail,
+        }
+    }
+
+    #[test]
+    fn sse_event_boundary_caps_the_tail_left_after_a_complete_event() {
+        // A complete event within the cap, then an unfinished one over it: refused at once, so
+        // `finish` can never hand out more than the cap.
+        assert!(capped(10)
+            .push(Bytes::from_static(b"data: 1\n\ndata: 0123456789"))
+            .is_err());
+        let mut sse = capped(10);
+        sse.push(Bytes::from_static(b"data: ")).unwrap();
+        assert!(sse
+            .push(Bytes::from_static(b"1\n\ndata: 0123456789"))
+            .is_err());
+    }
+
+    #[test]
+    fn sse_event_boundary_caps_a_complete_event_and_a_first_chunk() {
+        // One complete event larger than the cap, whether it arrives whole or after a held tail.
+        assert!(capped(8)
+            .push(Bytes::from_static(b"data: 0123456789\n\n"))
+            .is_err());
+        let mut sse = capped(8);
+        sse.push(Bytes::from_static(b"data")).unwrap();
+        assert!(sse.push(Bytes::from_static(b": 0123456789\n\n")).is_err());
+        // A first chunk with no boundary that is already over the cap.
+        assert!(capped(8)
+            .push(Bytes::from_static(b"data: 0123456789"))
+            .is_err());
+    }
+
+    #[test]
+    fn output_filter_errors_display_without_filter_text() {
+        let denied = OutputFilterFailure::Denied {
+            agent: "guard".to_string(),
+            status: 403,
+            body: "SECRET_TOKEN".to_string(),
+        };
+        let failed = OutputFilterFailure::Failed {
+            error: "Traceback: SECRET_TOKEN".to_string(),
+        };
+        assert_eq!(
+            denied.to_string(),
+            "output filter 'guard' denied the response (HTTP 403)"
+        );
+        assert_eq!(failed.to_string(), "output filter chain failed");
+        assert_eq!(
+            OutputRefusal::from(failed.clone()).to_string(),
+            failed.to_string()
+        );
+        let _: &dyn std::error::Error = &OutputRefusal::UpstreamIncomplete;
+    }
+
+    #[tokio::test]
+    async fn dropped_events_never_reach_the_inner_processor() {
+        let mut server = Server::new_async().await;
+        mock_chunk(&mut server, CHAT_PATH, "data: 1\n\n", 200, "").await;
+        mock_chunk(&mut server, CHAT_PATH, "data: 2\n\n", 200, "data: 2\n\n").await;
+        let recorder = Recorder::default();
+
+        let (body, _) = run_with(
+            recorder.clone(),
+            chain_with(Some("http"), server.url()),
+            &["data: 1\n\n", "data: 2\n\n"],
+            CHAT_PATH,
+            TerminalErrorFormat::OpenAiChatSse,
+        )
+        .await;
+
+        assert_eq!(body.unwrap(), Bytes::from_static(b"data: 2\n\n"));
+        assert_eq!(
+            *recorder.seen.lock().unwrap(),
+            vec![Bytes::from_static(b"data: 2\n\n")]
+        );
     }
 
     #[tokio::test]
