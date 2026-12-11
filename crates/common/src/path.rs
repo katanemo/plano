@@ -12,7 +12,6 @@ pub fn replace_params_in_path(
     let mut query_string_replaced = String::new();
     let mut current_param = String::new();
     let mut vars_replaced = HashSet::new();
-    let mut params: HashMap<String, String> = HashMap::new();
 
     let mut in_param = false;
     for c in path.chars() {
@@ -45,7 +44,6 @@ pub fn replace_params_in_path(
             } else {
                 query_string_replaced.push_str(&format!("?{}={}", param_name, value));
             }
-            params.insert(param_name.clone(), value);
         }
     }
 
@@ -53,7 +51,7 @@ pub fn replace_params_in_path(
     for param in prompt_target_params.iter() {
         if !vars_replaced.contains(&param.name) {
             if let Some(default_val) = &param.default {
-                params.insert(param.name.clone(), default_val.clone());
+                let default_val = urlencoding::encode(default_val);
                 if query_string_replaced.contains("?") {
                     query_string_replaced.push_str(&format!("&{}={}", param.name, default_val));
                 } else {
@@ -69,6 +67,7 @@ pub fn replace_params_in_path(
         .map_err(|e| e.to_string())?;
     let query_string = parsed_uri.query().unwrap_or("");
     let path_uri = parsed_uri.path();
+    let params = parsed_uri.query_pairs().into_owned().collect();
 
     Ok((path_uri.to_string(), query_string.to_string(), params))
 }
@@ -101,7 +100,7 @@ mod test {
 
         let out_params: HashMap<String, String> = vec![
             ("country".to_string(), "US".to_string()),
-            ("hello".to_string(), "hello%20world".to_string()),
+            ("hello".to_string(), "hello world".to_string()),
         ]
         .into_iter()
         .collect();
@@ -164,7 +163,7 @@ mod test {
             Ok((
                 "/foo/qux/baz/quux".to_string(),
                 "hello=world".to_string(),
-                HashMap::new()
+                HashMap::from([("hello".to_string(), "world".to_string())])
             ))
         );
 
@@ -181,7 +180,7 @@ mod test {
             Ok((
                 "/foo/qux/baz/quux".to_string(),
                 "hello=hello%20world".to_string(),
-                HashMap::new()
+                HashMap::from([("hello".to_string(), "hello world".to_string())])
             ))
         );
 
