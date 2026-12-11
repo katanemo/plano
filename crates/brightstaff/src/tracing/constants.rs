@@ -222,6 +222,14 @@ pub mod plano {
     /// decision when `routing.routing_budget.record_counterfactual` is enabled.
     /// Telemetry only — the counterfactual model is never dispatched.
     pub const SWITCH_COUNTERFACTUAL_ROUTE: &str = "plano.switch.counterfactual_route";
+
+    /// Set when a model-listener output filter refused the response and it was withheld:
+    /// `denied` (filter answered 4xx) or `error` (any other failure).
+    pub const OUTPUT_FILTER_OUTCOME: &str = "plano.output_filter.outcome";
+
+    /// Where the response was when the output filter refused it: `before_body` (the client
+    /// got an HTTP error) or `mid_stream` (the stream was cut off).
+    pub const OUTPUT_FILTER_PHASE: &str = "plano.output_filter.phase";
 }
 
 // =============================================================================

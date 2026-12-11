@@ -31,6 +31,12 @@ pub const LLM_ERR_PARSE: &str = "parse";
 pub const LLM_ERR_OTHER: &str = "other";
 pub const LLM_ERR_STREAM: &str = "stream";
 
+// Output filter failure values (`brightstaff_output_filter_failures_total`).
+pub const OUTPUT_FILTER_DENIED: &str = "denied";
+pub const OUTPUT_FILTER_ERROR: &str = "error";
+pub const OUTPUT_FILTER_PHASE_BEFORE_BODY: &str = "before_body";
+pub const OUTPUT_FILTER_PHASE_MID_STREAM: &str = "mid_stream";
+
 // Routing service outcome values.
 pub const ROUTING_SVC_DECISION_SERVED: &str = "decision_served";
 pub const ROUTING_SVC_NO_CANDIDATES: &str = "no_candidates";
