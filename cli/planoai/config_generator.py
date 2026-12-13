@@ -34,6 +34,7 @@ SUPPORTED_PROVIDERS_WITHOUT_BASE_URL = [
     "vercel",
     "openrouter",
     "edenai",
+    "iteracompute",
 ]
 
 CHATGPT_API_BASE = "https://chatgpt.com/backend-api/codex"

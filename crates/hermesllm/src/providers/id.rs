@@ -54,6 +54,7 @@ pub enum ProviderId {
     Meta,
     Minimax,
     EdenAI,
+    IteraCompute,
 }
 
 impl TryFrom<&str> for ProviderId {
@@ -92,6 +93,7 @@ impl TryFrom<&str> for ProviderId {
             "meta" => Ok(ProviderId::Meta),
             "minimax" => Ok(ProviderId::Minimax),
             "edenai" => Ok(ProviderId::EdenAI),
+            "iteracompute" => Ok(ProviderId::IteraCompute),
             _ => Err(format!("Unknown provider: {}", value)),
         }
     }
@@ -155,7 +157,10 @@ fn model_family(model_name: &str) -> ModelFamily {
 fn accepts_openai_content_part_cache_control(provider: ProviderId) -> bool {
     matches!(
         provider,
-        ProviderId::DigitalOcean | ProviderId::OpenRouter | ProviderId::EdenAI
+        ProviderId::DigitalOcean
+            | ProviderId::OpenRouter
+            | ProviderId::EdenAI
+            | ProviderId::IteraCompute
     )
 }
 
@@ -175,6 +180,7 @@ fn is_automatic_cache_provider(provider: ProviderId) -> bool {
             | ProviderId::DigitalOcean
             | ProviderId::OpenRouter
             | ProviderId::EdenAI
+            | ProviderId::IteraCompute
     )
 }
 
@@ -273,6 +279,7 @@ pub fn provider_cache_capability(provider: ProviderId) -> ProviderCacheCapabilit
         | ProviderId::DigitalOcean
         | ProviderId::OpenRouter
         | ProviderId::EdenAI
+        | ProviderId::IteraCompute
         | ProviderId::Vercel => ProviderCacheCapability::default(),
         // OpenAI-family automatic prefix caching also lives on the order of minutes;
         // the conservative default holds.
@@ -384,7 +391,8 @@ impl ProviderId {
                 | ProviderId::AstraflowCN
                 | ProviderId::Meta
                 | ProviderId::Minimax
-                | ProviderId::EdenAI,
+                | ProviderId::EdenAI
+                | ProviderId::IteraCompute,
                 SupportedAPIsFromClient::AnthropicMessagesAPI(_),
             ) => SupportedUpstreamAPIs::OpenAIChatCompletions(OpenAIApi::ChatCompletions),
 
@@ -411,7 +419,8 @@ impl ProviderId {
                 | ProviderId::AstraflowCN
                 | ProviderId::Meta
                 | ProviderId::Minimax
-                | ProviderId::EdenAI,
+                | ProviderId::EdenAI
+                | ProviderId::IteraCompute,
                 SupportedAPIsFromClient::OpenAIChatCompletions(_),
             ) => SupportedUpstreamAPIs::OpenAIChatCompletions(OpenAIApi::ChatCompletions),
 
@@ -487,6 +496,7 @@ impl Display for ProviderId {
             ProviderId::Meta => write!(f, "meta"),
             ProviderId::Minimax => write!(f, "minimax"),
             ProviderId::EdenAI => write!(f, "edenai"),
+            ProviderId::IteraCompute => write!(f, "iteracompute"),
         }
     }
 }
@@ -853,6 +863,65 @@ mod tests {
         let strategy = cache_marker_strategy(
             ProviderId::EdenAI,
             "anthropic/claude-3.5-sonnet",
+            &chat_completions(),
+        );
+        assert!(matches!(
+            strategy,
+            CacheMarkerStrategy::OpenAiContentPartCacheControl { .. }
+        ));
+    }
+
+    #[test]
+    fn test_iteracompute_parsing() {
+        assert_eq!(
+            ProviderId::try_from("iteracompute"),
+            Ok(ProviderId::IteraCompute)
+        );
+        assert_eq!(ProviderId::IteraCompute.to_string(), "iteracompute");
+        assert!(ProviderId::try_from("itera_compute").is_err());
+    }
+
+    #[test]
+    fn test_iteracompute_empty_models() {
+        // IteraCompute is a multi-vendor gateway, same as OpenRouter/Eden AI:
+        // live models are served via /v1/models rather than a static list.
+        assert!(ProviderId::IteraCompute.models().is_empty());
+    }
+
+    #[test]
+    fn test_iteracompute_compatible_api() {
+        use crate::clients::endpoints::{SupportedAPIsFromClient, SupportedUpstreamAPIs};
+
+        let openai_client =
+            SupportedAPIsFromClient::OpenAIChatCompletions(OpenAIApi::ChatCompletions);
+        let upstream = ProviderId::IteraCompute.compatible_api_for_client(&openai_client, false);
+        assert!(
+            matches!(upstream, SupportedUpstreamAPIs::OpenAIChatCompletions(_)),
+            "IteraCompute should map OpenAI client to OpenAIChatCompletions upstream"
+        );
+
+        let anthropic_client =
+            SupportedAPIsFromClient::AnthropicMessagesAPI(AnthropicApi::Messages);
+        let upstream = ProviderId::IteraCompute.compatible_api_for_client(&anthropic_client, false);
+        assert!(
+            matches!(upstream, SupportedUpstreamAPIs::OpenAIChatCompletions(_)),
+            "IteraCompute should translate Anthropic client to OpenAIChatCompletions upstream"
+        );
+
+        let responses_client = SupportedAPIsFromClient::OpenAIResponsesAPI(OpenAIApi::Responses);
+        let upstream = ProviderId::IteraCompute.compatible_api_for_client(&responses_client, false);
+        assert!(
+            matches!(upstream, SupportedUpstreamAPIs::OpenAIChatCompletions(_)),
+            "IteraCompute should translate Responses API client to OpenAIChatCompletions upstream"
+        );
+    }
+
+    #[test]
+    fn iteracompute_anthropic_uses_openai_content_part_markers() {
+        // IteraCompute uses slash-form model ids after the gateway prefix, same as OpenRouter.
+        let strategy = cache_marker_strategy(
+            ProviderId::IteraCompute,
+            "anthropic/claude-sonnet-5-5",
             &chat_completions(),
         );
         assert!(matches!(
