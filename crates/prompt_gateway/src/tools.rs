@@ -32,7 +32,7 @@ pub fn compute_request_path_body(
     http_method: &HttpMethod,
 ) -> Result<(String, Option<String>), String> {
     let tool_url_params = filter_tool_params(tool_params);
-    let (path_with_params, query_string, additional_params) = common::path::replace_params_in_path(
+    let (path_with_params, query_string, query_params) = common::path::replace_params_in_path(
         endpoint_path,
         &tool_url_params,
         prompt_target_params,
@@ -41,16 +41,7 @@ pub fn compute_request_path_body(
     let (path, body) = match http_method {
         HttpMethod::Get => (format!("{}?{}", path_with_params, query_string), None),
         HttpMethod::Post => {
-            let mut additional_params = additional_params;
-            if !query_string.is_empty() {
-                query_string.split("&").for_each(|param| {
-                    let mut parts = param.split("=");
-                    let key = parts.next().unwrap();
-                    let value = parts.next().unwrap();
-                    additional_params.insert(key.to_string(), value.to_string());
-                });
-            }
-            let body = serde_json::to_string(&additional_params).unwrap();
+            let body = serde_json::to_string(&query_params).unwrap();
             (path_with_params, Some(body))
         }
     };
@@ -61,6 +52,45 @@ pub fn compute_request_path_body(
 #[cfg(test)]
 mod test {
     use common::configuration::{HttpMethod, Parameter};
+
+    #[test]
+    fn test_compute_post_body_preserves_parameter_text() {
+        let tool_params = serde_yaml::from_str(
+            r#"
+      location: "Montréal, QC"
+      label: "a+b & c=d"
+      "#,
+        )
+        .unwrap();
+        let prompt_target_params = [Parameter {
+            name: "region".to_string(),
+            parameter_type: None,
+            description: "test target".to_string(),
+            required: None,
+            enum_values: None,
+            default: Some("A+B & C".to_string()),
+            in_path: None,
+            format: None,
+        }];
+        let (path, body) = super::compute_request_path_body(
+            "/weather?city={location}&units=km%2Fh",
+            &tool_params,
+            &prompt_target_params,
+            &HttpMethod::Post,
+        )
+        .unwrap();
+
+        assert_eq!(path, "/weather");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body.unwrap()).unwrap(),
+            serde_json::json!({
+                "city": "Montréal, QC",
+                "label": "a+b & c=d",
+                "units": "km/h",
+                "region": "A+B & C",
+            })
+        );
+    }
 
     #[test]
     fn test_compute_request_path_body() {
