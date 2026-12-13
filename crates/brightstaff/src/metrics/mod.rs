@@ -21,6 +21,7 @@
 //! - Prompt caching: `brightstaff_prompt_cache_requests_total`,
 //!   `brightstaff_session_binding_events_total` (cache read/write tokens are emitted as
 //!   `kind=cache_read|cache_write` on `brightstaff_llm_tokens_total`).
+//! - Output filters: `brightstaff_output_filter_failures_total`.
 //! - Process: via `metrics-process`.
 //! - Build: `brightstaff_build_info`.
 
@@ -186,6 +187,11 @@ fn describe_all() {
     describe_counter!(
         "brightstaff_session_binding_events_total",
         "Session binding lifecycle events, by event (currently: refresh)."
+    );
+
+    describe_counter!(
+        "brightstaff_output_filter_failures_total",
+        "Model-listener output filter chain failures. The unfiltered response was withheld. Labels: outcome (denied|error), phase (before_body|mid_stream)."
     );
 
     describe_gauge!(
@@ -373,6 +379,16 @@ pub fn record_router_decision(
         "route" => route,
     )
     .record(duration.as_secs_f64());
+}
+
+/// A model-listener output filter refused a response, which was withheld from the client.
+pub fn record_output_filter_failure(outcome: &'static str, phase: &'static str) {
+    counter!(
+        "brightstaff_output_filter_failures_total",
+        "outcome" => outcome,
+        "phase" => phase,
+    )
+    .increment(1);
 }
 
 /// A request that bypassed quality routing and replayed an existing decision instead.

@@ -179,13 +179,12 @@ impl<P: StreamProcessor> ResponsesStateProcessor<P> {
                 self.output_items = Some(response.output.clone());
             }
             Err(e) => {
-                let chunk_preview = String::from_utf8_lossy(&decompressed);
-                let preview_len = chunk_preview.len().min(200);
-                warn!(
-                    error = %e,
-                    preview = %&chunk_preview[..preview_len],
-                    "Failed to parse non-streaming ResponsesAPIResponse"
-                );
+                let chunk_preview: String = String::from_utf8_lossy(&decompressed)
+                    .chars()
+                    .take(200)
+                    .collect();
+                warn!(error = %e, "Failed to parse non-streaming ResponsesAPIResponse");
+                debug!(preview = %chunk_preview, "unparsed ResponsesAPIResponse preview");
             }
         }
     }

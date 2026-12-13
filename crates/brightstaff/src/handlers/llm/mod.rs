@@ -38,7 +38,8 @@ use crate::state::{
 };
 use crate::streaming::{
     create_streaming_response, create_streaming_response_with_output_filter, truncate_message,
-    LlmMetricsCtx, ObservableStreamProcessor, SessionUpdateCtx, StreamProcessor,
+    LlmMetricsCtx, ObservableStreamProcessor, OutputFilterFailure, OutputRefusal, SessionUpdateCtx,
+    StreamProcessor, TerminalErrorFormat, OUTPUT_FILTER_DENIED_MESSAGE,
 };
 use crate::tracing::{
     collect_custom_trace_attributes, llm as tracing_llm, operation_component,
@@ -235,20 +236,7 @@ async fn llm_chat_inner(
                     body,
                 }) => {
                     warn!(agent = %agent, status = %status, body = %body, "client error from filter chain");
-                    let error_json = serde_json::json!({
-                        "error": "FilterChainError",
-                        "agent": agent,
-                        "status": status,
-                        "agent_response": body
-                    });
-                    let mut error_response = Response::new(full(error_json.to_string()));
-                    *error_response.status_mut() =
-                        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
-                    error_response.headers_mut().insert(
-                        hyper::header::CONTENT_TYPE,
-                        hyper::header::HeaderValue::from_static("application/json"),
-                    );
-                    return Ok(error_response);
+                    return Ok(filter_chain_denied_response(&agent, status, &body));
                 }
                 Err(err) => {
                     warn!(error = %err, "filter chain processing failed");
@@ -868,6 +856,13 @@ async fn send_upstream(
         }),
     );
     request_headers.remove(header::CONTENT_LENGTH);
+    // Output filters read the raw response bytes, so ask the internal egress hop for identity
+    // encoding (the model listener's decompressor always advertises gzip/br here). A filter that
+    // cannot read compressed bytes would otherwise pass them through unredacted. The model
+    // listener's Envoy compressor still compresses the response for the client.
+    if filter_pipeline.has_output_filters() {
+        request_headers.remove(header::ACCEPT_ENCODING);
+    }
 
     // Inject current span's trace context so upstream spans are children of plano(llm)
     global::get_text_map_propagator(|propagator| {
@@ -946,6 +941,10 @@ async fn send_upstream(
         for (name, value) in response_headers.iter() {
             headers.insert(name, value.clone());
         }
+        // A filtered (or cut-off) body no longer has the upstream length.
+        if filter_pipeline.has_output_filters() {
+            headers.remove(header::CONTENT_LENGTH);
+        }
     }
 
     let byte_stream = llm_response.bytes_stream();
@@ -1006,13 +1005,39 @@ async fn send_upstream(
         filter_pipeline.output.as_ref().filter(|c| !c.is_empty()),
         output_filter_request_headers,
     ) {
-        create_streaming_response_with_output_filter(
+        let error_format = TerminalErrorFormat::for_response(
+            response_headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            is_streaming_request && upstream_status.is_success(),
+            request_path,
+        );
+        match create_streaming_response_with_output_filter(
             byte_stream,
             processor,
             output_chain.clone(),
             filter_headers,
             request_path.to_string(),
+            error_format,
         )
+        .await
+        {
+            Ok(streaming_response) => streaming_response,
+            Err(refusal) => {
+                let error_response = output_refusal_response(&refusal);
+                get_active_span(|span| {
+                    span.set_attribute(opentelemetry::KeyValue::new(
+                        crate::tracing::http::STATUS_CODE,
+                        error_response.status().as_u16() as i64,
+                    ));
+                    span.set_status(opentelemetry::trace::Status::error(match refusal {
+                        OutputRefusal::Filter(_) => "output filter refused the response",
+                        OutputRefusal::UpstreamIncomplete => "upstream response incomplete",
+                    }));
+                });
+                return Ok(error_response);
+            }
+        }
     } else {
         create_streaming_response(byte_stream, processor)
     };
@@ -1031,6 +1056,82 @@ async fn send_upstream(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// The response for a filter that denied a request or response (HTTP 4xx). Input and output
+/// filter denials share this shape.
+fn filter_chain_denied_response(
+    agent: &str,
+    status: u16,
+    body: &str,
+) -> Response<BoxBody<Bytes, hyper::Error>> {
+    let error_json = serde_json::json!({
+        "error": "FilterChainError",
+        "agent": agent,
+        "status": status,
+        "agent_response": body
+    });
+    let mut error_response = Response::new(full(error_json.to_string()));
+    *error_response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+    error_response.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("application/json"),
+    );
+    error_response
+}
+
+/// The response sent instead of the upstream one when it cannot be delivered with output filters.
+fn output_refusal_response(refusal: &OutputRefusal) -> Response<BoxBody<Bytes, hyper::Error>> {
+    match refusal {
+        OutputRefusal::Filter(failure) => output_filter_error_response(failure),
+        OutputRefusal::UpstreamIncomplete => {
+            let error_json = serde_json::json!({
+                "error": "UpstreamError",
+                "message": "upstream response ended before it was complete"
+            });
+            let mut error_response = Response::new(full(error_json.to_string()));
+            *error_response.status_mut() = StatusCode::BAD_GATEWAY;
+            error_response.headers_mut().insert(
+                hyper::header::CONTENT_TYPE,
+                hyper::header::HeaderValue::from_static("application/json"),
+            );
+            error_response
+        }
+    }
+}
+
+/// The response sent instead of the upstream one when the output filter chain refuses it before
+/// anything was sent. Unlike on the input side, neither the filter's response body nor the error
+/// detail is echoed: both can contain the model output that was being filtered (a 4xx from a
+/// filter framework often echoes its input).
+fn output_filter_error_response(
+    failure: &OutputFilterFailure,
+) -> Response<BoxBody<Bytes, hyper::Error>> {
+    match failure {
+        OutputFilterFailure::Denied { agent, status, .. } => {
+            let mut error_response =
+                filter_chain_denied_response(agent, *status, OUTPUT_FILTER_DENIED_MESSAGE);
+            // A denial is deterministic; don't let SDKs re-run the LLM call (they retry 408/409/429).
+            error_response.headers_mut().insert(
+                header::HeaderName::from_static("x-should-retry"),
+                header::HeaderValue::from_static("false"),
+            );
+            error_response
+        }
+        OutputFilterFailure::Failed { .. } => {
+            let error_json = serde_json::json!({
+                "error": "FilterChainError",
+                "message": "output filter chain failed"
+            });
+            let mut error_response = Response::new(full(error_json.to_string()));
+            *error_response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            error_response.headers_mut().insert(
+                hyper::header::CONTENT_TYPE,
+                hyper::header::HeaderValue::from_static("application/json"),
+            );
+            error_response
+        }
+    }
+}
 
 /// Resolves model aliases by looking up the requested model in the model_aliases map.
 /// Returns the target model if an alias is found, otherwise returns the original model.
@@ -1198,5 +1299,193 @@ mod tests {
             );
         assert_eq!(fail_path, "/v1/chat/completions");
         assert_ne!(success_path, fail_path);
+    }
+}
+
+#[cfg(test)]
+mod output_filter_response_tests {
+    use super::output_filter_error_response;
+    use crate::streaming::{OutputFilterFailure, OUTPUT_FILTER_DENIED_MESSAGE};
+    use http_body_util::BodyExt;
+    use hyper::StatusCode;
+
+    async fn body_json(
+        response: hyper::Response<http_body_util::combinators::BoxBody<bytes::Bytes, hyper::Error>>,
+    ) -> (StatusCode, Option<String>, serde_json::Value) {
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(hyper::header::CONTENT_TYPE)
+            .map(|v| v.to_str().unwrap().to_string());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            content_type,
+            serde_json::from_slice(&bytes).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn denied_keeps_input_filter_shape_without_echoing_the_filter_body() {
+        let response = output_filter_error_response(&OutputFilterFailure::Denied {
+            agent: "output_redactor".to_string(),
+            status: 403,
+            body: "matched SECRET_TOKEN".to_string(),
+        });
+        assert_eq!(
+            response
+                .headers()
+                .get("x-should-retry")
+                .map(|v| v.to_str().unwrap()),
+            Some("false")
+        );
+        let (status, content_type, json) = body_json(response).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(content_type.as_deref(), Some("application/json"));
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "error": "FilterChainError",
+                "agent": "output_redactor",
+                "status": 403,
+                "agent_response": OUTPUT_FILTER_DENIED_MESSAGE
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_is_a_generic_500() {
+        let response = output_filter_error_response(&OutputFilterFailure::Failed {
+            error: "Server error from agent 'x' (HTTP 500): SECRET_TOKEN".to_string(),
+        });
+        let (status, _, json) = body_json(response).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(json["error"], "FilterChainError");
+        assert!(!json.to_string().contains("SECRET_TOKEN"));
+    }
+
+    mod send_upstream_with_output_filters {
+        use super::super::{send_upstream, ConversationStateContext};
+        use common::configuration::{Agent, FilterPipeline, ResolvedFilterChain};
+        use http_body_util::BodyExt;
+        use hyper::StatusCode;
+        use mockito::{Matcher, Server};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        const PATH: &str = "/v1/chat/completions";
+
+        fn pipeline(filter_url: String) -> Arc<FilterPipeline> {
+            let agent = Agent {
+                id: "output_redactor".to_string(),
+                transport: None,
+                tool: None,
+                url: filter_url,
+                agent_type: Some("http".to_string()),
+            };
+            Arc::new(FilterPipeline {
+                input: None,
+                output: Some(ResolvedFilterChain {
+                    filter_ids: vec![agent.id.clone()],
+                    agents: HashMap::from([(agent.id.clone(), agent)]),
+                }),
+            })
+        }
+
+        async fn call(
+            upstream: &mockito::ServerGuard,
+            filters: &Arc<FilterPipeline>,
+        ) -> hyper::Response<http_body_util::combinators::BoxBody<bytes::Bytes, hyper::Error>>
+        {
+            let mut headers = hyper::HeaderMap::new();
+            headers.insert("accept-encoding", "gzip, br".parse().unwrap());
+            send_upstream(
+                &reqwest::Client::new(),
+                &format!("{}{}", upstream.url(), PATH),
+                &mut headers,
+                bytes::Bytes::from_static(b"{}"),
+                "gpt-4o-mini",
+                "gpt-4o-mini",
+                "gpt-4o-mini",
+                "gpt-4o-mini",
+                PATH,
+                false,
+                None,
+                ConversationStateContext {
+                    should_manage_state: false,
+                    original_input_items: Vec::new(),
+                },
+                None,
+                "test-request".to_string(),
+                filters,
+                None,
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn upstream_returning(body: &'static str) -> (mockito::ServerGuard, mockito::Mock) {
+            let mut upstream = Server::new_async().await;
+            let mock = upstream
+                .mock("POST", PATH)
+                .match_header("accept-encoding", Matcher::Missing)
+                .with_header("content-type", "application/json")
+                .with_body(body)
+                .create_async()
+                .await;
+            (upstream, mock)
+        }
+
+        #[tokio::test]
+        async fn denial_returns_the_filter_status_and_none_of_the_upstream_body() {
+            let (upstream, upstream_mock) = upstream_returning(r#"{"x":"SECRET_TOKEN"}"#).await;
+            let mut filter = Server::new_async().await;
+            filter
+                .mock("POST", PATH)
+                .with_status(403)
+                .with_body("found SECRET_TOKEN")
+                .create_async()
+                .await;
+
+            let response = call(&upstream, &pipeline(filter.url())).await;
+
+            upstream_mock.assert_async().await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(!String::from_utf8_lossy(&body).contains("SECRET_TOKEN"));
+        }
+
+        #[tokio::test]
+        async fn filter_outage_returns_500_and_none_of_the_upstream_body() {
+            let (upstream, _) = upstream_returning(r#"{"x":"SECRET_TOKEN"}"#).await;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let closed = format!("http://{}", listener.local_addr().unwrap());
+            drop(listener);
+
+            let response = call(&upstream, &pipeline(closed)).await;
+
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(!String::from_utf8_lossy(&body).contains("SECRET_TOKEN"));
+        }
+
+        #[tokio::test]
+        async fn approved_response_drops_the_stale_content_length() {
+            let (upstream, upstream_mock) = upstream_returning(r#"{"x":"SECRET_TOKEN"}"#).await;
+            let mut filter = Server::new_async().await;
+            filter
+                .mock("POST", PATH)
+                .with_body(r#"{"x":"[REDACTED]"}"#)
+                .create_async()
+                .await;
+
+            let response = call(&upstream, &pipeline(filter.url())).await;
+
+            upstream_mock.assert_async().await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(response.headers().get("content-length").is_none());
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..], br#"{"x":"[REDACTED]"}"#);
+        }
     }
 }
