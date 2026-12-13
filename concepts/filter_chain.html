@@ -291,6 +291,34 @@ direct LLM proxy requests (<code class="docutils literal notranslate"><span clas
 <li><p><strong>HTTP 5xx (Fatal Error)</strong>: An unexpected failure in the filter itself (for example, a crash or misconfiguration). Plano will surface the error back to the caller and record it in logs and traces.</p></li>
 </ul>
 <p>This semantics allows filters to enforce guardrails and policies (4xx) without blocking the entire system, while still surfacing critical failures (5xx) for investigation.</p>
+<p>Output filters on model listeners follow the same rule and <strong>fail closed</strong>: when an output filter
+returns 4xx, returns 5xx, or cannot be reached, the response it was given is never delivered to
+the client.</p>
+<ul class="simple">
+<li><p>Non-streaming responses are delivered only after the whole body has passed the output filters.
+If a filter refuses it, the caller gets an HTTP error instead: the filter’s 4xx with the same
+<code class="docutils literal notranslate"><span class="pre">FilterChainError</span></code> JSON shape as an input-filter rejection (with a fixed <code class="docutils literal notranslate"><span class="pre">agent_response</span></code>
+and <code class="docutils literal notranslate"><span class="pre">x-should-retry:</span> <span class="pre">false</span></code>), or HTTP 500 for any other failure. The same applies when a
+streaming response is refused before its first complete event. If the provider response breaks
+off before any of it is sent, the caller gets HTTP 502.</p></li>
+<li><p>If a filter refuses a later event of a streaming response, Plano stops reading from the provider
+and ends the stream with an error event in the client API’s format: an <code class="docutils literal notranslate"><span class="pre">error</span></code> object for the
+OpenAI APIs, or <code class="docutils literal notranslate"><span class="pre">event:</span> <span class="pre">error</span></code> for Anthropic Messages. SDKs raise this as an error instead of
+treating the response as complete.</p></li>
+<li><p>Plano never echoes an output filter’s error body or failure details to the caller. They can
+contain the model output that was being filtered, for example a framework validation error that
+quotes its input. They are logged at debug level.</p></li>
+<li><p>Output filters see whole units, however the provider response was split on the wire: the
+whole body of a non-streaming response (up to 64 MiB, so the filter must accept bodies of that
+size), and one or more complete SSE events at a time of a streaming response. A value split
+across two events is still seen in two calls. Return complete events too, each ending in a
+blank line, or drop them by returning an empty body.</p></li>
+<li><p>Use <code class="docutils literal notranslate"><span class="pre">type:</span> <span class="pre">http</span></code> for output filters. An MCP filter parses its input as JSON, so it refuses
+streaming responses (SSE). Plano logs a warning at startup when an output filter is not an
+<code class="docutils literal notranslate"><span class="pre">http</span></code> filter.</p></li>
+<li><p>Output filters receive the provider response uncompressed. Plano compresses the final response
+for the client as usual.</p></li>
+</ul>
 <p>If any filter fails or decides to terminate the request early (for example, after a policy violation), Plano will
 surface that outcome back to the caller and record it in logs and traces. This makes filter chains a safe and
 powerful abstraction for evolving your agent workflows over time.</p>
@@ -331,7 +359,7 @@ powerful abstraction for evolving your agent workflows over time.</p>
 </div><footer class="py-6 border-t border-border md:py-0">
 <div class="container flex flex-col items-center justify-between gap-4 md:h-24 md:flex-row">
 <div class="flex flex-col items-center gap-4 px-8 md:flex-row md:gap-2 md:px-0">
-<p class="text-sm leading-loose text-center text-muted-foreground md:text-left">© 2026, Katanemo Labs, a DigitalOcean Company Last updated: Dec 01, 2026. </p>
+<p class="text-sm leading-loose text-center text-muted-foreground md:text-left">© 2026, Katanemo Labs, a DigitalOcean Company Last updated: Dec 13, 2026. </p>
 </div>
 </div>
 </footer>
