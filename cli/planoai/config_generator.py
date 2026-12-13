@@ -1,6 +1,7 @@
 import json
 import os
 import uuid
+from planoai.defaults import COREWEAVE_BASE_URL
 from planoai.utils import convert_legacy_listeners
 from jinja2 import Environment, FileSystemLoader
 import yaml
@@ -30,6 +31,7 @@ SUPPORTED_PROVIDERS_WITHOUT_BASE_URL = [
     "moonshotai",
     "zhipu",
     "chatgpt",
+    "coreweave",
     "digitalocean",
     "vercel",
     "openrouter",
@@ -401,6 +403,12 @@ def validate_and_render_schema():
                     f"Invalid model name {model_name}. Please provide model name in the format <provider>/<model_id> or <provider>/* for wildcards."
                 )
             provider = model_name_tokens[0].strip()
+            if provider == "coreweave":
+                if model_provider.get("base_url"):
+                    # Preserve custom endpoints configured before CoreWeave was built in.
+                    provider = model_provider.pop("provider_interface", provider)
+                else:
+                    model_provider["base_url"] = COREWEAVE_BASE_URL
 
             # Check if this is a wildcard (provider/*)
             is_wildcard = model_name_tokens[-1].strip() == "*"

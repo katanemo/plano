@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+COREWEAVE_BASE_URL = "https://api.inference.wandb.ai/v1"
 DEFAULT_LLM_LISTENER_PORT = 12000
 # plano_config validation requires an http:// scheme on the OTLP endpoint.
 DEFAULT_OTLP_ENDPOINT = "http://localhost:4317"
@@ -71,6 +72,12 @@ PROVIDER_DEFAULTS: list[ProviderDefault] = [
         env_var="MISTRAL_API_KEY",
         base_url="https://api.mistral.ai/v1",
         model_pattern="mistral/*",
+    ),
+    ProviderDefault(
+        name="coreweave",
+        env_var="COREWEAVE_INFERENCE_API_KEY",
+        base_url=COREWEAVE_BASE_URL,
+        model_pattern="coreweave/*",
     ),
     # DigitalOcean Gradient is a first-class provider post-#889 — the
     # `digitalocean/` model prefix routes to the built-in Envoy cluster, no

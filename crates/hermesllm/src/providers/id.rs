@@ -46,6 +46,7 @@ pub enum ProviderId {
     Qwen,
     AmazonBedrock,
     ChatGPT,
+    CoreWeave,
     DigitalOcean,
     Vercel,
     OpenRouter,
@@ -82,6 +83,7 @@ impl TryFrom<&str> for ProviderId {
             "amazon_bedrock" => Ok(ProviderId::AmazonBedrock),
             "amazon" => Ok(ProviderId::AmazonBedrock), // alias
             "chatgpt" => Ok(ProviderId::ChatGPT),
+            "coreweave" => Ok(ProviderId::CoreWeave),
             "digitalocean" => Ok(ProviderId::DigitalOcean),
             "do" => Ok(ProviderId::DigitalOcean),    // alias
             "do_ai" => Ok(ProviderId::DigitalOcean), // alias
@@ -377,6 +379,7 @@ impl ProviderId {
                 | ProviderId::Moonshotai
                 | ProviderId::Zhipu
                 | ProviderId::Qwen
+                | ProviderId::CoreWeave
                 | ProviderId::DigitalOcean
                 | ProviderId::OpenRouter
                 | ProviderId::ChatGPT
@@ -404,6 +407,7 @@ impl ProviderId {
                 | ProviderId::Moonshotai
                 | ProviderId::Zhipu
                 | ProviderId::Qwen
+                | ProviderId::CoreWeave
                 | ProviderId::DigitalOcean
                 | ProviderId::OpenRouter
                 | ProviderId::ChatGPT
@@ -479,6 +483,7 @@ impl Display for ProviderId {
             ProviderId::Qwen => write!(f, "qwen"),
             ProviderId::AmazonBedrock => write!(f, "amazon_bedrock"),
             ProviderId::ChatGPT => write!(f, "chatgpt"),
+            ProviderId::CoreWeave => write!(f, "coreweave"),
             ProviderId::DigitalOcean => write!(f, "digitalocean"),
             ProviderId::Vercel => write!(f, "vercel"),
             ProviderId::OpenRouter => write!(f, "openrouter"),
@@ -803,6 +808,18 @@ mod tests {
             matches!(upstream, SupportedUpstreamAPIs::OpenAIChatCompletions(_)),
             "minimax should translate Anthropic client to OpenAIChatCompletions upstream"
         );
+    }
+
+    #[test]
+    fn coreweave_routes_client_apis_to_chat_completions() {
+        let provider = ProviderId::try_from("coreweave").unwrap();
+        for path in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
+            let client = SupportedAPIsFromClient::from_endpoint(path).unwrap();
+            assert_eq!(
+                provider.compatible_api_for_client(&client, false),
+                chat_completions()
+            );
+        }
     }
 
     #[test]

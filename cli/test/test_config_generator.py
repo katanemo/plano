@@ -298,6 +298,24 @@ model_providers:
 """,
     },
     {
+        "id": "coreweave_namespaced_model_and_custom_endpoint",
+        "expected_error": None,
+        "plano_config": """
+version: v0.4.0
+listeners:
+  - name: llm
+    type: model
+    port: 12000
+model_providers:
+  - model: coreweave/openai/gpt-oss-20b
+    passthrough_auth: true
+  - model: coreweave/*
+    base_url: http://localhost:9000/v1
+    provider_interface: openai
+    passthrough_auth: true
+""",
+    },
+    {
         "id": "edenai_is_supported_provider",
         "expected_error": None,
         "plano_config": """

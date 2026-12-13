@@ -58,19 +58,16 @@ impl LlmProviders {
         // 1. A full model ID like "openai/gpt-4" that we need to lookup
         // 2. A provider/model slug that should match a wildcard provider
         if let Some((provider_prefix, model_name)) = name.split_once('/') {
-            // Try to find the expanded model entry (e.g., "openai/gpt-4")
-            let full_model_id = format!("{}/{}", provider_prefix, model_name);
-            if let Some(provider) = self.providers.get(&full_model_id).cloned() {
-                return Some(provider);
-            }
-
-            // Try to find just the model name (for expanded wildcard entries)
-            if let Some(provider) = self.providers.get(model_name).cloned() {
-                return Some(provider);
+            let wildcard = self.wildcard_providers.get(provider_prefix);
+            // A short model alias may belong to a different provider serving the same model.
+            if let Some(provider) = self.providers.get(model_name) {
+                if wildcard.is_none_or(|w| w.provider_interface == provider.provider_interface) {
+                    return Some(Arc::clone(provider));
+                }
             }
 
             // Fall back to wildcard match (e.g., "openai/*")
-            if let Some(wildcard_provider) = self.wildcard_providers.get(provider_prefix) {
+            if let Some(wildcard_provider) = wildcard {
                 // Create a new provider with the specific model from the slug
                 let mut specific_provider = (**wildcard_provider).clone();
                 specific_provider.model = Some(model_name.to_string());
@@ -313,6 +310,24 @@ mod tests {
         // Should also be able to find by just model name (from expansion)
         let result = llm_providers.get("gpt-4");
         assert_eq!(result.unwrap().model.as_ref().unwrap(), "gpt-4");
+    }
+
+    #[test]
+    fn explicit_wildcard_provider_wins_over_another_providers_model_alias() {
+        let model = "openai/gpt-oss-20b";
+        let mut coreweave = create_test_provider("coreweave/*", Some("*".into()));
+        coreweave.provider_interface = LlmProviderType::CoreWeave;
+        let mut groq = create_test_provider("groq/openai/gpt-oss-20b", Some(model.into()));
+        groq.provider_interface = LlmProviderType::Groq;
+        let providers = LlmProviders::try_from(vec![coreweave, groq]).unwrap();
+
+        let routed = providers.get("coreweave/openai/gpt-oss-20b").unwrap();
+        assert_eq!(routed.provider_interface, LlmProviderType::CoreWeave);
+        assert_eq!(routed.model.as_deref(), Some(model));
+        assert_eq!(
+            providers.get(model).unwrap().provider_interface,
+            LlmProviderType::Groq
+        );
     }
 
     #[test]
