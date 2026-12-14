@@ -31,6 +31,7 @@ def test_zero_env_vars_produces_pure_passthrough():
     assert "vercel" in names
     assert "openrouter" in names
     assert "edenai" in names
+    assert "hopscotch" in names
     assert "openai" in names
     assert "anthropic" in names
 
@@ -125,3 +126,18 @@ def test_edenai_env_key_promotes_to_env_keyed():
     by_name = {p["name"]: p for p in cfg["model_providers"]}
     assert by_name["edenai"].get("access_key") == "$EDENAI_API_KEY"
     assert by_name["edenai"].get("passthrough_auth") is None
+
+
+def test_provider_defaults_hopscotch_is_configured():
+    by_name = {p.name: p for p in PROVIDER_DEFAULTS}
+    assert "hopscotch" in by_name
+    assert by_name["hopscotch"].env_var == "HOPSCOTCH_API_KEY"
+    assert by_name["hopscotch"].base_url == "https://api.hopscotchlabs.ai/v1"
+    assert by_name["hopscotch"].model_pattern == "hopscotch/*"
+
+
+def test_hopscotch_env_key_promotes_to_env_keyed():
+    cfg = synthesize_default_config(env={"HOPSCOTCH_API_KEY": "hop-1"})
+    by_name = {p["name"]: p for p in cfg["model_providers"]}
+    assert by_name["hopscotch"].get("access_key") == "$HOPSCOTCH_API_KEY"
+    assert by_name["hopscotch"].get("passthrough_auth") is None
