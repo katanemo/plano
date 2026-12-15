@@ -105,6 +105,15 @@ PROVIDER_DEFAULTS: list[ProviderDefault] = [
         base_url="https://api.edenai.run/v3",
         model_pattern="edenai/*",
     ),
+    # Hopscotch is an OpenAI-compatible gateway. Model ids after the gateway
+    # prefix name the serving provider, for example
+    # `hopscotch/google-aistudio/gemini-4-neon` or `hopscotch/z-ai/glm-5.3`.
+    ProviderDefault(
+        name="hopscotch",
+        env_var="HOPSCOTCH_API_KEY",
+        base_url="https://api.hopscotchlabs.ai/v1",
+        model_pattern="hopscotch/*",
+    ),
 ]
 
 
