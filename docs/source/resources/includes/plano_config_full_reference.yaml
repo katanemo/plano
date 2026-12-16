@@ -227,6 +227,17 @@ routing:
   # Opt-in: route only on a trailing user message; replay the prior decision on
   # tool results / assistant steps. Default false.
   # route_on_user_only: true
+  # Opt-in per-session cost gate on model switching (requires a `type: cost` entry
+  # in model_metrics_sources above). Presence turns it on; monitor
+  # brightstaff_cost_feed_models_loaded,
+  # brightstaff_cost_feed_last_success_timestamp_seconds, and
+  # brightstaff_routing_budget_cached_rate_fallbacks_total for feed outages or
+  # missing cached-read rates.
+  # routing_budget:
+  #   max_switch_spend_pct: 20     # 0-100; cap on switching overhead vs. never-switching
+  #   replenish_on_rebind: true    # reset running totals when a cold session re-binds
+  #   cache_read_discount: 0.1     # fallback input_rate * discount when feed omits cache_read
+  #   record_counterfactual: false # stamp plano.switch.counterfactual_route on vetoes
   # session_cache controls the backend used to store affinity state.
   # "memory" (default) is in-process and works for single-instance deployments.
   # "redis" shares state across replicas — required for multi-replica / Kubernetes setups.

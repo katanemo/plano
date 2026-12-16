@@ -561,6 +561,19 @@ properties:
           max_switch_spend_pct percent of the session's running never-switch baseline (what
           staying on the anchor would have cost). An outright-cheaper switch is free but
           never reduces the spend. Requires a cost source in model_metrics_sources.
+          Pricing-feed degradation modes to monitor: (1) If the cost feed is unreachable
+          or returns an empty catalog at startup, no rates are loaded
+          (brightstaff_cost_feed_models_loaded == 0,
+          brightstaff_cost_feed_last_success_timestamp_seconds == 0) and every switch
+          check fails open (reason="no_pricing"); on a failed or empty periodic refresh,
+          previously loaded rates are retained while
+          brightstaff_cost_feed_last_success_timestamp_seconds stops advancing so
+          staleness alerts can fire. (2) If a model's catalog entry omits a cached-read
+          rate, both the switch cost and the never-switch baseline fall back to
+          input_rate x cache_read_discount; monitor
+          brightstaff_routing_budget_cached_rate_fallbacks_total and the
+          plano.switch.cached_rate_fallback / plano.session.baseline_cached_rate_fallback
+          span attributes.
         properties:
           max_switch_spend_pct:
             type: number
@@ -583,8 +596,13 @@ properties:
             maximum: 1
             description: >
               Fallback used to estimate a model's cached input rate when the pricing feed
-              doesn't publish one (cached_rate = input_rate x discount). A pricing detail,
-              not a cost policy. Default 0.1.
+              doesn't publish one (cached_rate = input_rate x discount). Affects both
+              switch-cost estimates (anchor and warm return candidates) and the
+              never-switch baseline read cost; surfaced via
+              brightstaff_routing_budget_cached_rate_fallbacks_total{provider,model,kind}
+              (kind="switch_cost"|"baseline") and the plano.switch.cached_rate_fallback /
+              plano.session.baseline_cached_rate_fallback span attributes. A pricing
+              detail, not a cost policy. Default 0.1.
           record_counterfactual:
             type: boolean
             description: >

@@ -189,6 +189,13 @@ pub mod plano {
     /// cost so far. The denominator behind `plano.session.overhead_pct`.
     pub const SESSION_BASELINE_IN_USD: &str = "plano.session.baseline_in_usd";
 
+    /// Whether this warm turn's never-switch baseline read cost fell back to
+    /// `input_rate * cache_read_discount` because the pricing feed omitted `cache_read`
+    /// for the session's default model. Emitted on warm turns when `routing_budget` is
+    /// active and the default model's baseline read cost was priced.
+    pub const SESSION_BASELINE_CACHED_RATE_FALLBACK: &str =
+        "plano.session.baseline_cached_rate_fallback";
+
     /// Cumulative number of model switches taken during this warm session.
     pub const SESSION_SWITCHES: &str = "plano.session.switches";
 
@@ -202,6 +209,11 @@ pub mod plano {
     /// pricing only, output-token cost deliberately excluded. Negative when the candidate
     /// is outright cheaper than staying on the warm anchor.
     pub const SWITCH_COST_IN_USD: &str = "plano.switch.cost_in_usd";
+
+    /// Whether the switch-cost estimate fell back to `input_rate * cache_read_discount`
+    /// for the anchor or a warm candidate because the pricing feed omitted `cache_read`.
+    /// Emitted alongside `plano.switch.cost_in_usd` when a switch cost is evaluated.
+    pub const SWITCH_CACHED_RATE_FALLBACK: &str = "plano.switch.cached_rate_fallback";
 
     /// Tokens the switch candidate still has cached from an earlier visit this session
     /// (a return to a still-warm model). These re-read at the candidate's cached rate

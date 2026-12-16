@@ -95,7 +95,20 @@ with ``METRICS_BIND_ADDRESS``). It publishes:
 * Routing — ``brightstaff_router_decisions_total``,
   ``brightstaff_router_decision_duration_seconds``,
   ``brightstaff_routing_service_requests_total``,
-  ``brightstaff_session_cache_events_total``.
+  ``brightstaff_session_cache_events_total``,
+  ``brightstaff_session_switch_decisions_total`` (labels: ``decision``,
+  ``reason``),
+  ``brightstaff_cost_feed_models_loaded`` (label: ``provider``; ``0`` means
+  every ``routing.routing_budget`` check fails open with
+  ``reason="no_pricing"``),
+  ``brightstaff_cost_feed_last_success_timestamp_seconds`` (label:
+  ``provider``; Unix epoch timestamp of the last successful non-empty fetch,
+  or ``0`` if none has succeeded since startup — alert on staleness when a
+  periodic refresh fails and retained rates age out),
+  ``brightstaff_routing_budget_cached_rate_fallbacks_total`` (labels:
+  ``provider``, ``model``, ``kind`` = ``switch_cost`` | ``baseline``; counts
+  evaluations that fell back to ``input_rate * cache_read_discount`` because
+  the pricing feed omitted a cached-read rate).
 * Process & build — ``process_resident_memory_bytes``,
   ``process_cpu_seconds_total``, ``brightstaff_build_info``.
 
