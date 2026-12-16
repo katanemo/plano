@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::configuration::{
     CostProvider, LatencyProvider, MetricsSource, SelectionPolicy, SelectionPreference,
 };
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
+
+use crate::metrics as bs_metrics;
 
 const DO_PRICING_URL: &str = "https://api.digitalocean.com/v2/gen-ai/models/catalog";
 const MODELS_DEV_URL: &str = "https://models.dev/api.json";
@@ -105,9 +107,8 @@ impl ModelMetricsService {
                     let provider_name = cost_provider_name(&provider);
 
                     let data = fetch_cost_pricing(&provider, &url, &client, &aliases).await;
-                    info!(models = data.len(), provider = provider_name, url = %url, "fetched cost pricing");
-                    *cost_data.write().await = blended_costs(&data);
-                    *rates_data.write().await = data;
+                    apply_cost_fetch(&cost_data, &rates_data, provider_name, &url, data, true)
+                        .await;
 
                     if let Some(interval_secs) = cfg.refresh_interval {
                         let cost_clone = Arc::clone(&cost_data);
@@ -120,9 +121,15 @@ impl ModelMetricsService {
                                 let data =
                                     fetch_cost_pricing(&provider, &url, &client_clone, &aliases)
                                         .await;
-                                info!(models = data.len(), provider = provider_name, url = %url, "refreshed cost pricing");
-                                *cost_clone.write().await = blended_costs(&data);
-                                *rates_clone.write().await = data;
+                                apply_cost_fetch(
+                                    &cost_clone,
+                                    &rates_clone,
+                                    provider_name,
+                                    &url,
+                                    data,
+                                    false,
+                                )
+                                .await;
                             }
                         });
                     }
@@ -320,12 +327,65 @@ fn cost_provider_name(provider: &CostProvider) -> &'static str {
     }
 }
 
+fn unix_timestamp_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+async fn apply_cost_fetch(
+    cost_data: &RwLock<HashMap<String, f64>>,
+    rates_data: &RwLock<HashMap<String, ModelRates>>,
+    provider_name: &'static str,
+    url: &str,
+    fetched: Option<HashMap<String, ModelRates>>,
+    is_initial: bool,
+) {
+    match fetched {
+        Some(data) if !data.is_empty() => {
+            let count = data.len();
+            if is_initial {
+                info!(models = count, provider = provider_name, url = %url, "fetched cost pricing");
+            } else {
+                info!(models = count, provider = provider_name, url = %url, "refreshed cost pricing");
+            }
+            *cost_data.write().await = blended_costs(&data);
+            *rates_data.write().await = data;
+            bs_metrics::record_cost_feed_health(provider_name, count, Some(unix_timestamp_secs()));
+        }
+        outcome => {
+            let is_empty = outcome.is_some();
+            if is_initial {
+                if is_empty {
+                    warn!(
+                        provider = provider_name,
+                        url = %url,
+                        "cost pricing catalog returned no models on startup; routing_budget switch checks will fail open (reason=\"no_pricing\")"
+                    );
+                }
+                bs_metrics::record_cost_feed_health(provider_name, 0, Some(0.0));
+            } else {
+                let retained_models = rates_data.read().await.len();
+                warn!(
+                    provider = provider_name,
+                    url = %url,
+                    retained_models,
+                    empty_catalog = is_empty,
+                    "cost pricing refresh failed or returned empty catalog; retaining previously loaded rates"
+                );
+                bs_metrics::record_cost_feed_health(provider_name, retained_models, None);
+            }
+        }
+    }
+}
+
 async fn fetch_cost_pricing(
     provider: &CostProvider,
     url: &str,
     client: &reqwest::Client,
     aliases: &HashMap<String, String>,
-) -> HashMap<String, ModelRates> {
+) -> Option<HashMap<String, ModelRates>> {
     match provider {
         CostProvider::Digitalocean => fetch_do_pricing(url, client, aliases).await,
         CostProvider::ModelsDev => fetch_models_dev_pricing(url, client, aliases).await,
@@ -336,18 +396,25 @@ async fn fetch_do_pricing(
     url: &str,
     client: &reqwest::Client,
     aliases: &HashMap<String, String>,
-) -> HashMap<String, ModelRates> {
-    match client.get(url).send().await {
-        Ok(resp) => match resp.json::<DoModelList>().await {
-            Ok(list) => parse_do_pricing(list, aliases),
+) -> Option<HashMap<String, ModelRates>> {
+    let resp = match client.get(url).send().await {
+        Ok(resp) => match resp.error_for_status() {
+            Ok(resp) => resp,
             Err(err) => {
-                warn!(error = %err, url = %url, "failed to parse digitalocean pricing response");
-                HashMap::new()
+                warn!(error = %err, url = %url, "digitalocean pricing returned error status");
+                return None;
             }
         },
         Err(err) => {
             warn!(error = %err, url = %url, "failed to fetch digitalocean pricing");
-            HashMap::new()
+            return None;
+        }
+    };
+    match resp.json::<DoModelList>().await {
+        Ok(list) => Some(parse_do_pricing(list, aliases)),
+        Err(err) => {
+            warn!(error = %err, url = %url, "failed to parse digitalocean pricing response");
+            None
         }
     }
 }
@@ -388,18 +455,25 @@ async fn fetch_models_dev_pricing(
     url: &str,
     client: &reqwest::Client,
     aliases: &HashMap<String, String>,
-) -> HashMap<String, ModelRates> {
-    match client.get(url).send().await {
-        Ok(resp) => match resp.json::<HashMap<String, ModelsDevProvider>>().await {
-            Ok(providers) => parse_models_dev_pricing(providers, aliases),
+) -> Option<HashMap<String, ModelRates>> {
+    let resp = match client.get(url).send().await {
+        Ok(resp) => match resp.error_for_status() {
+            Ok(resp) => resp,
             Err(err) => {
-                warn!(error = %err, url = %url, "failed to parse models.dev pricing response");
-                HashMap::new()
+                warn!(error = %err, url = %url, "models.dev pricing returned error status");
+                return None;
             }
         },
         Err(err) => {
             warn!(error = %err, url = %url, "failed to fetch models.dev pricing");
-            HashMap::new()
+            return None;
+        }
+    };
+    match resp.json::<HashMap<String, ModelsDevProvider>>().await {
+        Ok(providers) => Some(parse_models_dev_pricing(providers, aliases)),
+        Err(err) => {
+            warn!(error = %err, url = %url, "failed to parse models.dev pricing response");
+            None
         }
     }
 }
@@ -850,5 +924,343 @@ mod tests {
         let result = rank_by_ascending_metric(&models, &data);
         // c (0.1) < b (0.5), then NaN "a" and missing "d" appended in original order
         assert_eq!(result, vec!["c", "b", "a", "d"]);
+    }
+
+    // ---- cost-feed health gauges & refresh retention ----
+
+    fn cost_source(provider: CostProvider, url: String) -> MetricsSource {
+        MetricsSource::Cost(common::configuration::CostMetricsConfig {
+            provider,
+            url: Some(url),
+            refresh_interval: None,
+            model_aliases: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn healthy_startup_fetch_publishes_models_loaded_and_timestamp() {
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("GET", "/api.json")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{
+                    "anthropic": {
+                        "models": {
+                            "claude-sonnet-4-5": {"cost": {"input": 3.0, "output": 15.0, "cache_read": 0.3}}
+                        }
+                    }
+                }"#,
+            )
+            .create_async()
+            .await;
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let sources = vec![cost_source(
+            CostProvider::ModelsDev,
+            format!("{}/api.json", server.url()),
+        )];
+
+        let svc = bs_metrics::run_with_local_recorder(
+            &recorder,
+            ModelMetricsService::new(&sources, reqwest::Client::new()),
+        )
+        .await;
+
+        // models.dev registers both `anthropic/claude-sonnet-4-5` and bare `claude-sonnet-4-5`
+        assert!(svc.model_rates("anthropic/claude-sonnet-4-5").await.is_some());
+        let rendered = handle.render();
+        let loaded = bs_metrics::find_prom_metric(
+            &rendered,
+            "brightstaff_cost_feed_models_loaded",
+            &[("provider", "models.dev")],
+        )
+        .expect("brightstaff_cost_feed_models_loaded gauge should exist");
+        let last_ok = bs_metrics::find_prom_metric(
+            &rendered,
+            "brightstaff_cost_feed_last_success_timestamp_seconds",
+            &[("provider", "models.dev")],
+        )
+        .expect("brightstaff_cost_feed_last_success_timestamp_seconds gauge should exist");
+
+        assert_eq!(loaded, 2.0);
+        assert!(
+            last_ok > 0.0,
+            "expected positive Unix timestamp, got {last_ok}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_startup_fetch_http_500_publishes_zero_gauges() {
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("GET", "/catalog")
+            .with_status(500)
+            .with_body("internal server error")
+            .create_async()
+            .await;
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let sources = vec![cost_source(
+            CostProvider::Digitalocean,
+            format!("{}/catalog", server.url()),
+        )];
+
+        let svc = bs_metrics::run_with_local_recorder(
+            &recorder,
+            ModelMetricsService::new(&sources, reqwest::Client::new()),
+        )
+        .await;
+
+        assert!(svc.cost_snapshot().await.is_empty());
+        let rendered = handle.render();
+        assert_eq!(
+            bs_metrics::find_prom_metric(
+                &rendered,
+                "brightstaff_cost_feed_models_loaded",
+                &[("provider", "digitalocean")],
+            ),
+            Some(0.0)
+        );
+        assert_eq!(
+            bs_metrics::find_prom_metric(
+                &rendered,
+                "brightstaff_cost_feed_last_success_timestamp_seconds",
+                &[("provider", "digitalocean")],
+            ),
+            Some(0.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_catalog_on_startup_publishes_zero_gauges_for_both_providers() {
+        let mut server = mockito::Server::new_async().await;
+        let _m_dev = server
+            .mock("GET", "/models-dev")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body("{}")
+            .create_async()
+            .await;
+        let _m_do = server
+            .mock("GET", "/do")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"data":[]}"#)
+            .create_async()
+            .await;
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let sources = vec![
+            cost_source(
+                CostProvider::ModelsDev,
+                format!("{}/models-dev", server.url()),
+            ),
+            cost_source(CostProvider::Digitalocean, format!("{}/do", server.url())),
+        ];
+
+        let _svc = bs_metrics::run_with_local_recorder(
+            &recorder,
+            ModelMetricsService::new(&sources, reqwest::Client::new()),
+        )
+        .await;
+
+        let rendered = handle.render();
+        for provider in ["models.dev", "digitalocean"] {
+            assert_eq!(
+                bs_metrics::find_prom_metric(
+                    &rendered,
+                    "brightstaff_cost_feed_models_loaded",
+                    &[("provider", provider)],
+                ),
+                Some(0.0),
+                "models_loaded should be 0 for empty {provider} catalog"
+            );
+            assert_eq!(
+                bs_metrics::find_prom_metric(
+                    &rendered,
+                    "brightstaff_cost_feed_last_success_timestamp_seconds",
+                    &[("provider", provider)],
+                ),
+                Some(0.0),
+                "last_success_timestamp_seconds should be 0 for empty {provider} catalog"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_or_empty_refresh_retains_rates_and_preserves_last_success_timestamp() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let cost_data = RwLock::new(HashMap::new());
+        let rates_data = RwLock::new(HashMap::new());
+
+        let initial_rates = HashMap::from([(
+            "anthropic/claude-sonnet-4-5".to_string(),
+            ModelRates {
+                input_per_million: 3.0,
+                output_per_million: 15.0,
+                cache_read_per_million: Some(0.3),
+            },
+        )]);
+
+        // Initial healthy load
+        bs_metrics::run_with_local_recorder(
+            &recorder,
+            apply_cost_fetch(
+                &cost_data,
+                &rates_data,
+                "models.dev",
+                "https://models.dev/api.json",
+                Some(initial_rates),
+                true,
+            ),
+        )
+        .await;
+
+        let rendered_initial = handle.render();
+        assert_eq!(
+            bs_metrics::find_prom_metric(
+                &rendered_initial,
+                "brightstaff_cost_feed_models_loaded",
+                &[("provider", "models.dev")],
+            ),
+            Some(1.0)
+        );
+        let ts_initial = bs_metrics::find_prom_metric(
+            &rendered_initial,
+            "brightstaff_cost_feed_last_success_timestamp_seconds",
+            &[("provider", "models.dev")],
+        )
+        .unwrap();
+        assert!(ts_initial > 0.0);
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Failed refresh (None): retains rates, keeps prior timestamp unchanged.
+        bs_metrics::run_with_local_recorder(
+            &recorder,
+            apply_cost_fetch(
+                &cost_data,
+                &rates_data,
+                "models.dev",
+                "https://models.dev/api.json",
+                None,
+                false,
+            ),
+        )
+        .await;
+
+        let retained = rates_data.read().await;
+        assert_eq!(retained.len(), 1);
+        assert!(retained.contains_key("anthropic/claude-sonnet-4-5"));
+        drop(retained);
+        let rendered_after_fail = handle.render();
+        assert_eq!(
+            bs_metrics::find_prom_metric(
+                &rendered_after_fail,
+                "brightstaff_cost_feed_models_loaded",
+                &[("provider", "models.dev")],
+            ),
+            Some(1.0)
+        );
+        let ts_after_fail = bs_metrics::find_prom_metric(
+            &rendered_after_fail,
+            "brightstaff_cost_feed_last_success_timestamp_seconds",
+            &[("provider", "models.dev")],
+        )
+        .unwrap();
+        assert_eq!(ts_after_fail, ts_initial);
+
+        // Empty catalog refresh (Some(empty)): still retains rates and keeps prior timestamp.
+        bs_metrics::run_with_local_recorder(
+            &recorder,
+            apply_cost_fetch(
+                &cost_data,
+                &rates_data,
+                "models.dev",
+                "https://models.dev/api.json",
+                Some(HashMap::new()),
+                false,
+            ),
+        )
+        .await;
+
+        assert_eq!(rates_data.read().await.len(), 1);
+        let rendered_after_empty = handle.render();
+        assert_eq!(
+            bs_metrics::find_prom_metric(
+                &rendered_after_empty,
+                "brightstaff_cost_feed_models_loaded",
+                &[("provider", "models.dev")],
+            ),
+            Some(1.0)
+        );
+        let ts_after_empty = bs_metrics::find_prom_metric(
+            &rendered_after_empty,
+            "brightstaff_cost_feed_last_success_timestamp_seconds",
+            &[("provider", "models.dev")],
+        )
+        .unwrap();
+        assert_eq!(ts_after_empty, ts_initial);
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Subsequent successful refresh updates both rates and timestamp.
+        let updated_rates = HashMap::from([
+            (
+                "anthropic/claude-sonnet-4-5".to_string(),
+                ModelRates {
+                    input_per_million: 3.0,
+                    output_per_million: 15.0,
+                    cache_read_per_million: Some(0.3),
+                },
+            ),
+            (
+                "openai/gpt-4o".to_string(),
+                ModelRates {
+                    input_per_million: 2.5,
+                    output_per_million: 10.0,
+                    cache_read_per_million: Some(1.25),
+                },
+            ),
+        ]);
+        bs_metrics::run_with_local_recorder(
+            &recorder,
+            apply_cost_fetch(
+                &cost_data,
+                &rates_data,
+                "models.dev",
+                "https://models.dev/api.json",
+                Some(updated_rates),
+                false,
+            ),
+        )
+        .await;
+
+        assert_eq!(rates_data.read().await.len(), 2);
+        let rendered_after_recover = handle.render();
+        assert_eq!(
+            bs_metrics::find_prom_metric(
+                &rendered_after_recover,
+                "brightstaff_cost_feed_models_loaded",
+                &[("provider", "models.dev")],
+            ),
+            Some(2.0)
+        );
+        let ts_after_recover = bs_metrics::find_prom_metric(
+            &rendered_after_recover,
+            "brightstaff_cost_feed_last_success_timestamp_seconds",
+            &[("provider", "models.dev")],
+        )
+        .unwrap();
+        assert!(
+            ts_after_recover > ts_initial,
+            "expected timestamp to advance on recovery ({ts_after_recover} <= {ts_initial})"
+        );
     }
 }

@@ -17,7 +17,10 @@
 //! - Routing: `brightstaff_router_decisions_total`,
 //!   `brightstaff_router_decision_duration_seconds`,
 //!   `brightstaff_routing_service_requests_total`,
-//!   `brightstaff_session_cache_events_total`.
+//!   `brightstaff_session_cache_events_total`,
+//!   `brightstaff_cost_feed_models_loaded`,
+//!   `brightstaff_cost_feed_last_success_timestamp_seconds`,
+//!   `brightstaff_routing_budget_cached_rate_fallbacks_total`.
 //! - Prompt caching: `brightstaff_prompt_cache_requests_total`,
 //!   `brightstaff_session_binding_events_total` (cache read/write tokens are emitted as
 //!   `kind=cache_read|cache_write` on `brightstaff_llm_tokens_total`).
@@ -187,6 +190,18 @@ fn describe_all() {
     describe_counter!(
         "brightstaff_session_binding_events_total",
         "Session binding lifecycle events, by event (currently: refresh)."
+    );
+    describe_gauge!(
+        "brightstaff_cost_feed_models_loaded",
+        "Number of entries currently loaded in the cost rates map, by provider. 0 indicates every routing-budget switch check fails open (reason=\"no_pricing\")."
+    );
+    describe_gauge!(
+        "brightstaff_cost_feed_last_success_timestamp_seconds",
+        "Unix epoch timestamp (seconds) of the last successful non-empty cost pricing fetch, by provider, or 0 if no fetch has succeeded since startup."
+    );
+    describe_counter!(
+        "brightstaff_routing_budget_cached_rate_fallbacks_total",
+        "Routing-budget cost evaluations that fell back to input_rate * cache_read_discount because the pricing feed omitted a cached-read rate, by provider, model, and kind (switch_cost|baseline)."
     );
 
     describe_counter!(
@@ -448,4 +463,117 @@ pub fn record_session_switch_decision(decision: &'static str, reason: &'static s
         "reason" => reason,
     )
     .increment(1);
+}
+
+/// Record cost-feed health gauges for a pricing provider (`"digitalocean"` | `"models.dev"`).
+/// Always updates `brightstaff_cost_feed_models_loaded`; updates
+/// `brightstaff_cost_feed_last_success_timestamp_seconds` only when `Some(ts)` is provided
+/// (passing `None` on a failed/empty refresh preserves the prior timestamp so staleness alerts
+/// fire).
+pub fn record_cost_feed_health(
+    provider: &'static str,
+    models_loaded: usize,
+    last_success_timestamp_secs: Option<f64>,
+) {
+    gauge!(
+        "brightstaff_cost_feed_models_loaded",
+        "provider" => provider,
+    )
+    .set(models_loaded as f64);
+    if let Some(ts) = last_success_timestamp_secs {
+        gauge!(
+            "brightstaff_cost_feed_last_success_timestamp_seconds",
+            "provider" => provider,
+        )
+        .set(ts);
+    }
+}
+
+/// Record that a routing-budget cost evaluation fell back to
+/// `input_rate * cache_read_discount` because the pricing feed omitted a published
+/// cached-read rate. `kind` is `"switch_cost"` or `"baseline"` (see
+/// `metrics::labels::CACHED_RATE_FALLBACK_*`).
+pub fn record_routing_budget_cached_rate_fallback(provider: &str, model: &str, kind: &'static str) {
+    counter!(
+        "brightstaff_routing_budget_cached_rate_fallbacks_total",
+        "provider" => provider.to_string(),
+        "model" => model.to_string(),
+        "kind" => kind,
+    )
+    .increment(1);
+}
+
+#[cfg(test)]
+pub(crate) async fn run_with_local_recorder<R, F>(recorder: &R, future: F) -> F::Output
+where
+    R: metrics::Recorder,
+    F: std::future::Future,
+{
+    struct WithLocalRecorder<'a, R, Fut> {
+        recorder: &'a R,
+        future: std::pin::Pin<Box<Fut>>,
+    }
+
+    impl<R: metrics::Recorder, Fut: std::future::Future> std::future::Future
+        for WithLocalRecorder<'_, R, Fut>
+    {
+        type Output = Fut::Output;
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            let recorder = self.recorder;
+            metrics::with_local_recorder(recorder, || self.future.as_mut().poll(cx))
+        }
+    }
+
+    WithLocalRecorder {
+        recorder,
+        future: Box::pin(future),
+    }
+    .await
+}
+
+#[cfg(test)]
+pub(crate) fn find_prom_metric(
+    rendered: &str,
+    name: &str,
+    expected_labels: &[(&str, &str)],
+) -> Option<f64> {
+    for line in rendered.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix(name) else {
+            continue;
+        };
+        if expected_labels.is_empty() {
+            if let Some(val_str) = rest.strip_prefix(' ') {
+                return val_str.trim().parse::<f64>().ok();
+            }
+            continue;
+        }
+        let Some(after_open) = rest.strip_prefix('{') else {
+            continue;
+        };
+        let Some((labels_str, val_part)) = after_open.split_once('}') else {
+            continue;
+        };
+        let parsed_labels: Vec<(&str, &str)> = labels_str
+            .split(',')
+            .filter_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                Some((k.trim(), v.trim().trim_matches('"')))
+            })
+            .collect();
+        if parsed_labels.len() != expected_labels.len() {
+            continue;
+        }
+        if expected_labels.iter().all(|exp| parsed_labels.contains(exp)) {
+            return val_part.trim().parse::<f64>().ok();
+        }
+    }
+    None
 }

@@ -311,28 +311,49 @@ from idle-time vs. the provider's cache window rather than a cache-hit signal
 (Envoy admin/stats on **:9901/stats**):
 
 
-| Metric                                                                             | What it tells you                                                    |
-| ---------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| `brightstaff_session_switch_decisions_total{decision="allowed"|"retained",reason}` | How often the budget let a switch through vs. vetoed it, and why      |
-| `brightstaff_prompt_cache_requests_total{provider,model,outcome="hit"|"miss"}`     | Real provider cache hit rate                                         |
-| `brightstaff_session_cache_events_total{outcome}`                                  | Session binding lookups/stores                                      |
+| Metric                                                                             | What it tells you                                                                           |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `brightstaff_session_switch_decisions_total{decision="allowed"\|"retained",reason}` | How often the budget let a switch through vs. vetoed it, and why                            |
+| `brightstaff_cost_feed_models_loaded{provider}`                                    | Entries currently loaded from the cost feed (`0` means every switch fails open `no_pricing`) |
+| `brightstaff_cost_feed_last_success_timestamp_seconds{provider}`                   | Unix epoch seconds of last successful non-empty fetch (`0` if never succeeded; alert on age) |
+| `brightstaff_routing_budget_cached_rate_fallbacks_total{provider,model,kind}`      | Switch-cost (`kind="switch_cost"`) or baseline (`kind="baseline"`) calls using `cache_read_discount` fallback |
+| `brightstaff_prompt_cache_requests_total{provider,model,outcome="hit"\|"miss"}`     | Real provider cache hit rate                                                                |
+| `brightstaff_session_cache_events_total{outcome}`                                  | Session binding lookups/stores                                                              |
 
 
 ```bash
-curl -s localhost:9092/metrics | grep -E 'session_switch_decisions|prompt_cache_requests'
+curl -s localhost:9092/metrics | grep -E 'session_switch_decisions|cost_feed_|cached_rate_fallbacks|prompt_cache_requests'
 ```
+
+> **Pricing-feed degradation modes:**
+> - **Empty or unreachable feed:** If the startup fetch fails or returns an empty
+>   catalog, `brightstaff_cost_feed_models_loaded == 0` and
+>   `brightstaff_cost_feed_last_success_timestamp_seconds == 0`, so every
+>   `routing_budget` switch check fails open (`reason="no_pricing"`). On a failed
+>   or empty periodic refresh, Plano retains the previously loaded rates to avoid
+>   wiping out valid pricing during transient outages, while
+>   `brightstaff_cost_feed_last_success_timestamp_seconds` stops advancing so
+>   staleness alerts (`time() - brightstaff_cost_feed_last_success_timestamp_seconds > ...`) fire.
+> - **Missing cached-read rate:** When a model's catalog entry omits a cached-read
+>   rate, Plano falls back to `input_rate * cache_read_discount` for both the
+>   switch cost (warm anchor and warm return candidates) and the never-switch
+>   baseline. Watch `brightstaff_routing_budget_cached_rate_fallbacks_total` and
+>   the `plano.switch.cached_rate_fallback` /
+>   `plano.session.baseline_cached_rate_fallback` span attributes.
 
 **Traces** — run with `--with-tracing` and inspect the routing span per request:
 
 - `plano.cache.warm` — whether the session's cache was considered warm this turn
 - `plano.cache.idle_ms` — how long since the session was last used
 - `plano.switch.cost_in_usd` — actual input-token cost of the proposed switch (output excluded)
+- `plano.switch.cached_rate_fallback` — `true` if the switch-cost estimate fell back to `input_rate * cache_read_discount` for the anchor or a warm candidate because the pricing feed omitted `cache_read`
 - `plano.switch.candidate_warm_tokens` — context the candidate still has cached from an earlier visit this session (a return to a warm model re-reads only the delta, so its `cost_in_usd` is far lower than a full re-ingest)
 - `plano.switch.overhead_ceiling_in_usd` — overhead ceiling (`max_switch_spend_pct`% x baseline) when the switch was evaluated
 - `plano.switch.decision` — `allowed` or `retained`
 - `plano.session.overhead_pct` — cumulative switching overhead consumed, as a % of the never-switch baseline (compare directly to `max_switch_spend_pct`)
 - `plano.session.switch_spend_in_usd` — cumulative $ actually spent on switches this session
 - `plano.session.baseline_in_usd` — cumulative $ staying on the anchor would have cost (the denominator)
+- `plano.session.baseline_cached_rate_fallback` — `true` if this warm turn's never-switch baseline read cost fell back to `input_rate * cache_read_discount` because the pricing feed omitted `cache_read` for the session's default model
 - `plano.session.switches` — switches taken so far this session
 - `plano.session.total_cost_in_usd` — cumulative *actual* conversation cost (input +
   output), priced from the catalog and refined from real usage each turn (reflects cost

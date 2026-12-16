@@ -86,3 +86,9 @@ pub const SWITCH_REASON_NO_PRICING: &str = "no_pricing";
 /// The last message was not a user turn, so the prior routing decision was replayed
 /// instead of re-running the router.
 pub const ROUTING_SKIP_NOT_USER_TURN: &str = "not_user_turn";
+
+// Cached-rate fallback kind (brightstaff_routing_budget_cached_rate_fallbacks_total).
+/// Fallback discount used while estimating a proposed model switch cost.
+pub const CACHED_RATE_FALLBACK_SWITCH_COST: &str = "switch_cost";
+/// Fallback discount used while pricing the session's never-switch baseline.
+pub const CACHED_RATE_FALLBACK_BASELINE: &str = "baseline";

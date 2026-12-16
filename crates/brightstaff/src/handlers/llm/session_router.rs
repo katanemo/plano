@@ -387,6 +387,8 @@ pub async fn route(
     let mut switches;
     let mut switched = false;
     let mut cost_opt: Option<f64> = None;
+    let mut switch_cached_rate_fallback_opt: Option<bool> = None;
+    let mut baseline_cached_rate_fallback_opt: Option<bool> = None;
     let mut ceiling_opt: Option<f64> = None;
     let mut candidate_warm_tokens: u64 = 0;
     let mut counterfactual: Option<String> = None;
@@ -415,14 +417,29 @@ pub async fn route(
             // denominator the overhead cap is measured against. Missing pricing → no
             // growth this turn.
             let turn_baseline = match routing_budget {
-                Some(cfg) => orchestrator
+                Some(cfg) => match orchestrator
                     .context_read_cost_in_usd(
                         context_tokens,
                         &session_default,
                         cfg.cache_read_discount,
                     )
                     .await
-                    .unwrap_or(0.0),
+                {
+                    Some(est) => {
+                        baseline_cached_rate_fallback_opt = Some(est.used_cached_rate_fallback);
+                        if est.used_cached_rate_fallback {
+                            let (provider, model_name) =
+                                bs_metrics::split_provider_model(&session_default);
+                            bs_metrics::record_routing_budget_cached_rate_fallback(
+                                provider,
+                                model_name,
+                                metric_labels::CACHED_RATE_FALLBACK_BASELINE,
+                            );
+                        }
+                        est.cost_usd
+                    }
+                    None => 0.0,
+                },
                 None => 0.0,
             };
             baseline_usd = b.baseline_usd + turn_baseline;
@@ -474,8 +491,29 @@ pub async fn route(
                             "switch allowed — missing pricing data, cannot gate"
                         );
                     }
-                    Some(cost) => {
+                    Some(est) => {
+                        let cost = est.cost_usd;
+                        let cached_rate_fallback = est.used_cached_rate_fallback();
                         cost_opt = Some(cost);
+                        switch_cached_rate_fallback_opt = Some(cached_rate_fallback);
+                        if est.anchor_used_fallback {
+                            let (provider, model_name) =
+                                bs_metrics::split_provider_model(&b.anchor_model);
+                            bs_metrics::record_routing_budget_cached_rate_fallback(
+                                provider,
+                                model_name,
+                                metric_labels::CACHED_RATE_FALLBACK_SWITCH_COST,
+                            );
+                        }
+                        if est.candidate_used_fallback {
+                            let (provider, model_name) =
+                                bs_metrics::split_provider_model(facts.candidate_model);
+                            bs_metrics::record_routing_budget_cached_rate_fallback(
+                                provider,
+                                model_name,
+                                metric_labels::CACHED_RATE_FALLBACK_SWITCH_COST,
+                            );
+                        }
                         if cost <= 0.0 {
                             // Outright cheaper: allowed for free. Does NOT reduce spend —
                             // the "saving" is vs a path we didn't take, not real money.
@@ -487,6 +525,7 @@ pub async fn route(
                                 anchor = %b.anchor_model,
                                 candidate = %facts.candidate_model,
                                 switch_cost_in_usd = cost,
+                                cached_rate_fallback,
                                 "switch allowed — candidate is no more expensive than staying"
                             );
                         } else if switch_spend_usd + cost <= ceiling {
@@ -501,6 +540,7 @@ pub async fn route(
                                 switch_cost_in_usd = cost,
                                 switch_spend_in_usd = switch_spend_usd,
                                 overhead_ceiling_in_usd = ceiling,
+                                cached_rate_fallback,
                                 "switch allowed — within session overhead cap"
                             );
                         } else {
@@ -523,6 +563,7 @@ pub async fn route(
                                 switch_cost_in_usd = cost,
                                 switch_spend_in_usd = switch_spend_usd,
                                 overhead_ceiling_in_usd = ceiling,
+                                cached_rate_fallback,
                                 "switch vetoed — would exceed session overhead cap, retaining anchor"
                             );
                         }
@@ -611,6 +652,12 @@ pub async fn route(
                 tracing_plano::SESSION_BASELINE_IN_USD,
                 baseline_usd,
             ));
+            if let Some(baseline_fallback) = baseline_cached_rate_fallback_opt {
+                span.set_attribute(KeyValue::new(
+                    tracing_plano::SESSION_BASELINE_CACHED_RATE_FALLBACK,
+                    baseline_fallback,
+                ));
+            }
             span.set_attribute(KeyValue::new(
                 tracing_plano::SESSION_SWITCHES,
                 switches as i64,
@@ -624,6 +671,12 @@ pub async fn route(
         ));
         if let Some(cost) = cost_opt {
             span.set_attribute(KeyValue::new(tracing_plano::SWITCH_COST_IN_USD, cost));
+            if let Some(switch_fallback) = switch_cached_rate_fallback_opt {
+                span.set_attribute(KeyValue::new(
+                    tracing_plano::SWITCH_CACHED_RATE_FALLBACK,
+                    switch_fallback,
+                ));
+            }
             span.set_attribute(KeyValue::new(
                 tracing_plano::SWITCH_CANDIDATE_WARM_TOKENS,
                 candidate_warm_tokens as i64,
@@ -1834,6 +1887,277 @@ mod tests {
         assert!(
             stored.last_used.elapsed().unwrap() < Duration::from_secs(5),
             "the binding should have been refreshed"
+        );
+    }
+
+    // ---- cached-rate fallback telemetry (metrics + span attributes) ----
+
+    #[derive(Debug, Clone, Default)]
+    struct InMemorySpanExporter {
+        spans: Arc<std::sync::Mutex<Vec<opentelemetry_sdk::trace::SpanData>>>,
+    }
+
+    impl opentelemetry_sdk::trace::SpanExporter for InMemorySpanExporter {
+        fn export(
+            &self,
+            batch: Vec<opentelemetry_sdk::trace::SpanData>,
+        ) -> impl std::future::Future<Output = opentelemetry_sdk::error::OTelSdkResult> + Send {
+            self.spans.lock().unwrap().extend(batch);
+            std::future::ready(Ok(()))
+        }
+
+        fn shutdown_with_timeout(
+            &mut self,
+            _timeout: Duration,
+        ) -> opentelemetry_sdk::error::OTelSdkResult {
+            Ok(())
+        }
+
+        fn set_resource(&mut self, _resource: &opentelemetry_sdk::Resource) {}
+    }
+
+    fn span_bool_attr(span: &opentelemetry_sdk::trace::SpanData, key: &str) -> Option<bool> {
+        span.attributes.iter().find_map(|kv| {
+            if kv.key.as_str() == key {
+                match kv.value {
+                    opentelemetry::Value::Bool(b) => Some(b),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+    }
+
+    fn orch_with_custom_rates(rates: HashMap<String, ModelRates>) -> OrchestratorService {
+        let metrics = Arc::new(ModelMetricsService::from_rates_for_test(rates));
+        let cache = Arc::new(MemorySessionCache::new(100));
+        OrchestratorService::with_routing(
+            "http://localhost/v1/chat/completions".to_string(),
+            "m".to_string(),
+            "p".to_string(),
+            None,
+            Some(metrics),
+            Some(600),
+            cache,
+            None,
+            8192,
+        )
+    }
+
+    async fn run_route_with_telemetry(
+        orch: &OrchestratorService,
+        budget: &EffectiveRoutingBudget,
+        facts: RouteFacts<'_>,
+    ) -> (RouteDecision, String, Vec<opentelemetry_sdk::trace::SpanData>) {
+        use opentelemetry::trace::{
+            FutureExt as _, TraceContextExt as _, Tracer as _, TracerProvider as _,
+        };
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let tracer = provider.tracer("session_router_test");
+        let span = tracer.start("routing");
+        let cx = opentelemetry::Context::new().with_span(span);
+
+        let decision = bs_metrics::run_with_local_recorder(
+            &recorder,
+            route(orch, Some(budget), facts).with_context(cx.clone()),
+        )
+        .await;
+        cx.span().end();
+        let _ = provider.force_flush();
+
+        let spans = exporter.spans.lock().unwrap().clone();
+        (decision, handle.render(), spans)
+    }
+
+    #[tokio::test]
+    async fn warm_switch_with_published_cached_rates_emits_false_and_no_fallback_counter() {
+        let orch = orch_with_rates();
+        seed_warm_binding(&orch, 2.0, 0.0, 30).await;
+        let st = routing_budget(25.0);
+
+        let (decision, rendered, spans) =
+            run_route_with_telemetry(&orch, &st, facts_for("openai/pricey")).await;
+
+        assert!(decision.switched);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            span_bool_attr(&spans[0], tracing_plano::SWITCH_CACHED_RATE_FALLBACK),
+            Some(false)
+        );
+        assert_eq!(
+            span_bool_attr(
+                &spans[0],
+                tracing_plano::SESSION_BASELINE_CACHED_RATE_FALLBACK,
+            ),
+            Some(false)
+        );
+        assert!(
+            !rendered.contains("brightstaff_routing_budget_cached_rate_fallbacks_total"),
+            "did not expect fallback counter to be emitted:\n{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_switch_with_anchor_omitting_cached_rate_emits_true_and_increments_counters() {
+        let mut rates = HashMap::new();
+        rates.insert(
+            "anthropic/expensive".to_string(),
+            ModelRates {
+                input_per_million: 3.0,
+                output_per_million: 15.0,
+                cache_read_per_million: None,
+            },
+        );
+        rates.insert(
+            "openai/pricey".to_string(),
+            ModelRates {
+                input_per_million: 5.0,
+                output_per_million: 15.0,
+                cache_read_per_million: Some(0.5),
+            },
+        );
+        let orch = orch_with_custom_rates(rates);
+        seed_warm_binding(&orch, 2.0, 0.0, 30).await;
+        let st = routing_budget(25.0);
+
+        let (decision, rendered, spans) =
+            run_route_with_telemetry(&orch, &st, facts_for("openai/pricey")).await;
+
+        assert!(decision.switched);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            span_bool_attr(&spans[0], tracing_plano::SWITCH_CACHED_RATE_FALLBACK),
+            Some(true)
+        );
+        assert_eq!(
+            span_bool_attr(
+                &spans[0],
+                tracing_plano::SESSION_BASELINE_CACHED_RATE_FALLBACK,
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            bs_metrics::find_prom_metric(
+                &rendered,
+                "brightstaff_routing_budget_cached_rate_fallbacks_total",
+                &[
+                    ("provider", "anthropic"),
+                    ("model", "expensive"),
+                    ("kind", "baseline"),
+                ],
+            ),
+            Some(1.0),
+            "expected baseline fallback counter in:\n{rendered}"
+        );
+        assert_eq!(
+            bs_metrics::find_prom_metric(
+                &rendered,
+                "brightstaff_routing_budget_cached_rate_fallbacks_total",
+                &[
+                    ("provider", "anthropic"),
+                    ("model", "expensive"),
+                    ("kind", "switch_cost"),
+                ],
+            ),
+            Some(1.0),
+            "expected switch_cost fallback counter in:\n{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_return_where_only_candidate_omits_cached_rate_emits_candidate_switch_fallback() {
+        let mut rates = HashMap::new();
+        rates.insert(
+            "anthropic/expensive".to_string(),
+            ModelRates {
+                input_per_million: 3.0,
+                output_per_million: 15.0,
+                cache_read_per_million: Some(0.3),
+            },
+        );
+        rates.insert(
+            "openai/pricey".to_string(),
+            ModelRates {
+                input_per_million: 5.0,
+                output_per_million: 15.0,
+                cache_read_per_million: None,
+            },
+        );
+        let orch = orch_with_custom_rates(rates);
+        orch.store_binding(
+            "s1",
+            None,
+            SessionBinding {
+                anchor_model: "anthropic/expensive".to_string(),
+                default_model: "anthropic/expensive".to_string(),
+                requested_model: CLIENT_MODEL.to_string(),
+                route_name: None,
+                prefix_hash: Some(1),
+                last_used: SystemTime::now() - Duration::from_secs(30),
+                cached_tokens: 100_000,
+                baseline_usd: 0.40,
+                switch_spend_usd: 0.0,
+                switches: 1,
+                session_cost_usd: 0.0,
+                history: vec![RouteVisit {
+                    model: "openai/pricey".to_string(),
+                    last_used: SystemTime::now() - Duration::from_secs(30),
+                    cached_tokens: 100_000,
+                }],
+            },
+            Some(Duration::from_secs(3600)),
+        )
+        .await;
+        let st = routing_budget(25.0);
+
+        let (decision, rendered, spans) =
+            run_route_with_telemetry(&orch, &st, facts_for("openai/pricey")).await;
+
+        assert!(decision.switched);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            span_bool_attr(&spans[0], tracing_plano::SWITCH_CACHED_RATE_FALLBACK),
+            Some(true)
+        );
+        assert_eq!(
+            span_bool_attr(
+                &spans[0],
+                tracing_plano::SESSION_BASELINE_CACHED_RATE_FALLBACK,
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            bs_metrics::find_prom_metric(
+                &rendered,
+                "brightstaff_routing_budget_cached_rate_fallbacks_total",
+                &[
+                    ("provider", "openai"),
+                    ("model", "pricey"),
+                    ("kind", "switch_cost"),
+                ],
+            ),
+            Some(1.0),
+            "expected candidate switch_cost fallback counter in:\n{rendered}"
+        );
+        assert_eq!(
+            bs_metrics::find_prom_metric(
+                &rendered,
+                "brightstaff_routing_budget_cached_rate_fallbacks_total",
+                &[
+                    ("provider", "anthropic"),
+                    ("model", "expensive"),
+                    ("kind", "baseline"),
+                ],
+            ),
+            None
         );
     }
 }

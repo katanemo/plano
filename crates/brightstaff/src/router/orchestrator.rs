@@ -56,6 +56,30 @@ pub fn switch_cost_in_usd(
     candidate_cost - anchor_cost
 }
 
+/// Result of estimating the input-token cost of a proposed model switch, together with
+/// whether either side fell back to `input_rate * cache_read_discount` because the
+/// pricing feed omitted a published cached-read rate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwitchCostEstimate {
+    pub cost_usd: f64,
+    pub anchor_used_fallback: bool,
+    pub candidate_used_fallback: bool,
+}
+
+impl SwitchCostEstimate {
+    pub fn used_cached_rate_fallback(&self) -> bool {
+        self.anchor_used_fallback || self.candidate_used_fallback
+    }
+}
+
+/// Result of pricing one turn's never-switch context read cost on the session's default
+/// model, together with whether the fallback `cache_read_discount` was used.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContextReadCostEstimate {
+    pub cost_usd: f64,
+    pub used_cached_rate_fallback: bool,
+}
+
 pub struct OrchestratorService {
     orchestrator_url: String,
     client: reqwest::Client,
@@ -285,16 +309,24 @@ impl OrchestratorService {
         candidate_model: &str,
         candidate_warm_tokens: u64,
         cache_read_discount: f64,
-    ) -> Option<f64> {
+    ) -> Option<SwitchCostEstimate> {
         let anchor = self.model_rates(anchor_model).await?;
         let candidate = self.model_rates(candidate_model).await?;
-        Some(switch_cost_in_usd(
+        let cost_usd = switch_cost_in_usd(
             context_tokens,
             candidate_warm_tokens,
             anchor.cached_input_rate(cache_read_discount),
             candidate.input_per_million,
             candidate.cached_input_rate(cache_read_discount),
-        ))
+        );
+        let anchor_used_fallback = anchor.cache_read_per_million.is_none();
+        let candidate_used_fallback = candidate_warm_tokens.min(context_tokens) > 0
+            && candidate.cache_read_per_million.is_none();
+        Some(SwitchCostEstimate {
+            cost_usd,
+            anchor_used_fallback,
+            candidate_used_fallback,
+        })
     }
 
     /// This turn's contribution to the session's *never-switch* baseline: the USD cost of
@@ -309,10 +341,13 @@ impl OrchestratorService {
         context_tokens: u64,
         model: &str,
         cache_read_discount: f64,
-    ) -> Option<f64> {
+    ) -> Option<ContextReadCostEstimate> {
         let rates = self.model_rates(model).await?;
         let context_millions = context_tokens as f64 / TOKENS_PER_MILLION;
-        Some(context_millions * rates.cached_input_rate(cache_read_discount))
+        Some(ContextReadCostEstimate {
+            cost_usd: context_millions * rates.cached_input_rate(cache_read_discount),
+            used_cached_rate_fallback: rates.cache_read_per_million.is_none(),
+        })
     }
 
     // ---- LLM routing ----
@@ -729,5 +764,142 @@ mod tests {
         let cold = switch_cost_in_usd(100_000, 0, 0.3, 2.0, 0.5);
         assert!((cold - 0.17).abs() < 1e-9, "cold cost {cold} != 0.17");
         assert!(warm < cold, "returning to a warm model must be cheaper");
+    }
+
+    // ---- cached-rate fallback detection ----
+
+    fn service_with_rates(
+        rates: HashMap<String, super::super::model_metrics::ModelRates>,
+    ) -> OrchestratorService {
+        let metrics = Arc::new(ModelMetricsService::from_rates_for_test(rates));
+        OrchestratorService::with_routing(
+            "http://localhost:12001/v1/chat/completions".to_string(),
+            "Plano-Orchestrator".to_string(),
+            "plano-orchestrator".to_string(),
+            None,
+            Some(metrics),
+            Some(600),
+            Arc::new(MemorySessionCache::new(100)),
+            None,
+            orchestrator_model_v1::MAX_TOKEN_LEN,
+        )
+    }
+
+    #[tokio::test]
+    async fn estimate_switch_cost_tracks_cached_rate_fallback_accurately() {
+        use super::super::model_metrics::ModelRates;
+
+        let mut rates = HashMap::new();
+        rates.insert(
+            "anthropic/with-cache".to_string(),
+            ModelRates {
+                input_per_million: 3.0,
+                output_per_million: 15.0,
+                cache_read_per_million: Some(0.3),
+            },
+        );
+        rates.insert(
+            "openai/with-cache".to_string(),
+            ModelRates {
+                input_per_million: 5.0,
+                output_per_million: 15.0,
+                cache_read_per_million: Some(0.5),
+            },
+        );
+        rates.insert(
+            "anthropic/no-cache".to_string(),
+            ModelRates {
+                input_per_million: 3.0,
+                output_per_million: 15.0,
+                cache_read_per_million: None,
+            },
+        );
+        rates.insert(
+            "openai/no-cache".to_string(),
+            ModelRates {
+                input_per_million: 5.0,
+                output_per_million: 15.0,
+                cache_read_per_million: None,
+            },
+        );
+        let svc = service_with_rates(rates);
+        let (a_pub, c_pub) = ("anthropic/with-cache", "openai/with-cache");
+        let (a_raw, c_raw) = ("anthropic/no-cache", "openai/no-cache");
+
+        // Both publish cache_read -> no fallback.
+        let both_published = svc
+            .estimate_switch_cost_in_usd(100_000, a_pub, c_pub, 50_000, 0.1)
+            .await
+            .unwrap();
+        assert!(!both_published.anchor_used_fallback);
+        assert!(!both_published.candidate_used_fallback);
+        assert!(!both_published.used_cached_rate_fallback());
+
+        // Anchor omits cache_read -> anchor_used_fallback = true.
+        let anchor_missing = svc
+            .estimate_switch_cost_in_usd(100_000, a_raw, c_pub, 0, 0.1)
+            .await
+            .unwrap();
+        assert!(anchor_missing.anchor_used_fallback);
+        assert!(!anchor_missing.candidate_used_fallback);
+        assert!(anchor_missing.used_cached_rate_fallback());
+
+        // Cold switch (candidate_warm_tokens == 0) to candidate omitting cache_read ->
+        // candidate only uses uncached input rate, so candidate_used_fallback MUST be false.
+        let cold_candidate_missing = svc
+            .estimate_switch_cost_in_usd(100_000, a_pub, c_raw, 0, 0.1)
+            .await
+            .unwrap();
+        assert!(!cold_candidate_missing.anchor_used_fallback);
+        assert!(!cold_candidate_missing.candidate_used_fallback);
+        assert!(!cold_candidate_missing.used_cached_rate_fallback());
+
+        // Warm return (candidate_warm_tokens > 0) to candidate omitting cache_read ->
+        // candidate uses its cached rate fallback, so candidate_used_fallback = true.
+        let warm_candidate_missing = svc
+            .estimate_switch_cost_in_usd(100_000, a_pub, c_raw, 80_000, 0.1)
+            .await
+            .unwrap();
+        assert!(!warm_candidate_missing.anchor_used_fallback);
+        assert!(warm_candidate_missing.candidate_used_fallback);
+        assert!(warm_candidate_missing.used_cached_rate_fallback());
+    }
+
+    #[tokio::test]
+    async fn context_read_cost_tracks_cached_rate_fallback() {
+        use super::super::model_metrics::ModelRates;
+
+        let mut rates = HashMap::new();
+        rates.insert(
+            "anthropic/with-cache".to_string(),
+            ModelRates {
+                input_per_million: 3.0,
+                output_per_million: 15.0,
+                cache_read_per_million: Some(0.3),
+            },
+        );
+        rates.insert(
+            "anthropic/no-cache".to_string(),
+            ModelRates {
+                input_per_million: 3.0,
+                output_per_million: 15.0,
+                cache_read_per_million: None,
+            },
+        );
+        let svc = service_with_rates(rates);
+
+        let published = svc
+            .context_read_cost_in_usd(100_000, "anthropic/with-cache", 0.1)
+            .await
+            .unwrap();
+        assert!(!published.used_cached_rate_fallback);
+        assert!((published.cost_usd - 0.03).abs() < 1e-9);
+
+        let fallback = svc
+            .context_read_cost_in_usd(100_000, "anthropic/no-cache", 0.1)
+            .await
+            .unwrap();
+        assert!(fallback.used_cached_rate_fallback);
+        assert!((fallback.cost_usd - 0.03).abs() < 1e-9);
     }
 }
