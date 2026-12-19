@@ -178,7 +178,7 @@ def test_prompt_gateway_arch_direct_response(stream):
         assert "days" in message
         assert any(
             message.startswith(word) for word in PREFILL_LIST
-        ), f"Expected assistant message to start with one of {PREFILL_LIST}, but got '{assistant_message}'"
+        ), f"Expected assistant message to start with one of {PREFILL_LIST}, but got '{message}'"
 
 
 @pytest.mark.parametrize("stream", [True, False])
