@@ -26,7 +26,7 @@ Plano uses a [preference-aligned router](https://arxiv.org/abs/2506.16655) to an
 - **Plano CLI**: `uv tool install planoai` or `pip install planoai`
 - **OpenClaw**: `npm install -g openclaw@latest`
 - **API keys**:
-  - `MOONSHOT_API_KEY` — from [Moonshot AI](https://www..moonshot.ai/)
+  - `MOONSHOT_API_KEY` — from [Moonshot AI](https://www.moonshot.ai/)
   - `ANTHROPIC_API_KEY` — from [Anthropic](https://console.anthropic.com/)
 
 ## Quick Start
