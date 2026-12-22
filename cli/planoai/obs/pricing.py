@@ -283,6 +283,8 @@ def _parse_do_pricing(data: Any) -> dict[str, ModelPrice]:
                 "prompt_cache_read_per_token",
             ],
             [
+                "cache_read_input_price_per_million",
+                "input_cache_read",
                 "cached_input_price_per_million",
                 "cached_input_per_million",
                 "cached_input_per_mtok",

@@ -146,6 +146,60 @@ def test_parse_do_catalog_divides_large_values_as_per_million():
     assert prices["mystery-model"].output_per_token_usd == 15.0 / 1_000_000
 
 
+def test_parse_do_catalog_reads_cached_input_rate():
+    """DO publishes the cached-read rate as `cache_read_input_price_per_million`
+    or `input_cache_read`. The explicit name wins when both are present, same
+    as `DoPricing::cache_read` in model_metrics.rs."""
+    from planoai.obs.pricing import _parse_do_pricing
+
+    base = {"input_price_per_million": 2.5e-6, "output_price_per_million": 1e-5}
+    sample = {
+        "data": [
+            {
+                "model_id": "explicit",
+                "pricing": {**base, "cache_read_input_price_per_million": 1.25e-6},
+            },
+            {
+                "model_id": "alt-name",
+                "pricing": {**base, "input_cache_read": 1.25e-6},
+            },
+            {
+                "model_id": "both",
+                "pricing": {
+                    **base,
+                    "cache_read_input_price_per_million": 1.25e-6,
+                    "input_cache_read": 2e-6,
+                },
+            },
+        ]
+    }
+    prices = _parse_do_pricing(sample)
+    assert prices["explicit"].cached_input_per_token_usd == 1.25e-6
+    assert prices["alt-name"].cached_input_per_token_usd == 1.25e-6
+    assert prices["both"].cached_input_per_token_usd == 1.25e-6
+
+
+def test_do_catalog_cost_uses_cached_input_rate():
+    from planoai.obs.pricing import _parse_do_pricing
+
+    sample = {
+        "data": [
+            {
+                "model_id": "openai-gpt-4o",
+                "pricing": {
+                    "input_price_per_million": 2.5e-6,
+                    "output_price_per_million": 1e-5,
+                    "cache_read_input_price_per_million": 1.25e-6,
+                },
+            },
+        ]
+    }
+    catalog = PricingCatalog(_parse_do_pricing(sample))
+    # 200 fresh @ 2.5e-6 = 5e-4; 800 cached @ 1.25e-6 = 1e-3; 100 out @ 1e-5 = 1e-3
+    cost = catalog.cost_for_call(_call("openai-gpt-4o", 1000, 100, cached=800))
+    assert cost == 0.0025
+
+
 _MODELS_DEV_SAMPLE = {
     "anthropic": {
         "id": "anthropic",
