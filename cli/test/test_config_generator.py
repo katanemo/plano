@@ -316,6 +316,45 @@ model_providers:
 """,
     },
     {
+        "id": "flexai_is_supported_provider",
+        "expected_error": None,
+        "plano_config": """
+version: v0.4.0
+
+listeners:
+  - name: llm
+    type: model
+    port: 12000
+
+model_providers:
+  - model: flexai/*
+    base_url: https://api.flex.ai/v1
+    passthrough_auth: true
+
+  - model: flexai/gpt-oss-120b
+    base_url: https://eu.api.flex.ai/v1
+    access_key: $FLEXAI_API_KEY
+
+""",
+    },
+    {
+        "id": "flexai_requires_base_url",
+        "expected_error": "Provider 'flexai' requires 'base_url'",
+        "plano_config": """
+version: v0.4.0
+
+listeners:
+  - name: llm
+    type: model
+    port: 12000
+
+model_providers:
+  - model: flexai/gpt-oss-120b
+    access_key: $FLEXAI_API_KEY
+
+""",
+    },
+    {
         "id": "duplicate_routeing_preference_name",
         "expected_error": "Duplicate routing preference name",
         "plano_config": """

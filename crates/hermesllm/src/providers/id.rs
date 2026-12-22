@@ -54,6 +54,7 @@ pub enum ProviderId {
     Meta,
     Minimax,
     EdenAI,
+    FlexAI,
 }
 
 impl TryFrom<&str> for ProviderId {
@@ -92,6 +93,7 @@ impl TryFrom<&str> for ProviderId {
             "meta" => Ok(ProviderId::Meta),
             "minimax" => Ok(ProviderId::Minimax),
             "edenai" => Ok(ProviderId::EdenAI),
+            "flexai" => Ok(ProviderId::FlexAI),
             _ => Err(format!("Unknown provider: {}", value)),
         }
     }
@@ -311,6 +313,7 @@ impl ProviderId {
             ProviderId::DigitalOcean => "digitalocean",
             ProviderId::Meta => "meta",
             ProviderId::Minimax => "minimax",
+            ProviderId::FlexAI => "flexai",
             ProviderId::Astraflow | ProviderId::AstraflowCN => return Vec::new(),
             _ => return Vec::new(),
         };
@@ -384,7 +387,8 @@ impl ProviderId {
                 | ProviderId::AstraflowCN
                 | ProviderId::Meta
                 | ProviderId::Minimax
-                | ProviderId::EdenAI,
+                | ProviderId::EdenAI
+                | ProviderId::FlexAI,
                 SupportedAPIsFromClient::AnthropicMessagesAPI(_),
             ) => SupportedUpstreamAPIs::OpenAIChatCompletions(OpenAIApi::ChatCompletions),
 
@@ -411,7 +415,8 @@ impl ProviderId {
                 | ProviderId::AstraflowCN
                 | ProviderId::Meta
                 | ProviderId::Minimax
-                | ProviderId::EdenAI,
+                | ProviderId::EdenAI
+                | ProviderId::FlexAI,
                 SupportedAPIsFromClient::OpenAIChatCompletions(_),
             ) => SupportedUpstreamAPIs::OpenAIChatCompletions(OpenAIApi::ChatCompletions),
 
@@ -487,6 +492,7 @@ impl Display for ProviderId {
             ProviderId::Meta => write!(f, "meta"),
             ProviderId::Minimax => write!(f, "minimax"),
             ProviderId::EdenAI => write!(f, "edenai"),
+            ProviderId::FlexAI => write!(f, "flexai"),
         }
     }
 }
@@ -859,6 +865,54 @@ mod tests {
             strategy,
             CacheMarkerStrategy::OpenAiContentPartCacheControl { .. }
         ));
+    }
+
+    #[test]
+    fn test_flexai_parsing_and_models() {
+        assert_eq!(ProviderId::try_from("flexai"), Ok(ProviderId::FlexAI));
+        assert_eq!(ProviderId::FlexAI.to_string(), "flexai");
+        assert!(ProviderId::try_from("flex_ai").is_err());
+
+        let models = ProviderId::FlexAI.models();
+        assert!(
+            models.iter().any(|m| m == "gpt-oss-120b"),
+            "flexai models should include gpt-oss-120b"
+        );
+        for model in &models {
+            assert!(
+                !model.contains('/'),
+                "Model name '{}' should not contain provider prefix",
+                model
+            );
+        }
+    }
+
+    #[test]
+    fn test_flexai_compatible_api() {
+        use crate::clients::endpoints::{SupportedAPIsFromClient, SupportedUpstreamAPIs};
+
+        let openai_client =
+            SupportedAPIsFromClient::OpenAIChatCompletions(OpenAIApi::ChatCompletions);
+        let upstream = ProviderId::FlexAI.compatible_api_for_client(&openai_client, false);
+        assert!(
+            matches!(upstream, SupportedUpstreamAPIs::OpenAIChatCompletions(_)),
+            "flexai should map OpenAI client to OpenAIChatCompletions upstream"
+        );
+
+        let anthropic_client =
+            SupportedAPIsFromClient::AnthropicMessagesAPI(AnthropicApi::Messages);
+        let upstream = ProviderId::FlexAI.compatible_api_for_client(&anthropic_client, false);
+        assert!(
+            matches!(upstream, SupportedUpstreamAPIs::OpenAIChatCompletions(_)),
+            "flexai should translate Anthropic client to OpenAIChatCompletions upstream"
+        );
+
+        let responses_client = SupportedAPIsFromClient::OpenAIResponsesAPI(OpenAIApi::Responses);
+        let upstream = ProviderId::FlexAI.compatible_api_for_client(&responses_client, false);
+        assert!(
+            matches!(upstream, SupportedUpstreamAPIs::OpenAIChatCompletions(_)),
+            "flexai should translate Responses API client to OpenAIChatCompletions upstream"
+        );
     }
 
     #[test]

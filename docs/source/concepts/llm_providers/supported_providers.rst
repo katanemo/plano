@@ -660,6 +660,30 @@ Qwen (Alibaba)
         access_key: $DASHSCOPE_API_KEY
         base_url: "https://dashscope-intl.aliyuncs.com"
 
+FlexAI
+~~~~~~
+
+**Provider Prefix:** ``flexai/``
+
+**API Endpoint:** ``/v1/chat/completions``
+
+**Authentication:** API Key + Base URL - Get your API key from `FlexAI <https://flex.ai>`_ and set ``FLEXAI_API_KEY``. Use ``https://api.flex.ai/v1``, or ``https://eu.api.flex.ai/v1`` for the EU region. See the `FlexAI docs <https://docs.flex.ai>`_.
+
+**Supported Chat Models:** Open-weight chat models served by FlexAI, including gpt-oss-120b, DeepSeek, GLM, Qwen, Llama and Gemma. Model IDs are the bare names returned by ``GET /v1/models``.
+
+.. code-block:: yaml
+
+    llm_providers:
+      # Configure all known FlexAI models with wildcard expansion
+      - model: flexai/*
+        access_key: $FLEXAI_API_KEY
+        base_url: https://api.flex.ai/v1
+
+      # Or configure a specific model in the EU region
+      - model: flexai/gpt-oss-120b
+        access_key: $FLEXAI_API_KEY
+        base_url: https://eu.api.flex.ai/v1
+
 Ollama
 ~~~~~~
 
