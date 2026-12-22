@@ -347,9 +347,19 @@ async fn llm_chat_inner(
         };
 
     // Context size for the switch-cost estimate, computed before the router consumes
-    // the request. Only needed when stickiness could act on a session.
+    // the request. Compute canonical baseline tokens whenever session_id is present so
+    // response-side usage can refine empirical cross-model tokenizer scales.
+    let baseline_tokens: u64 = if session_id.is_some() {
+        session_router::baseline_context_tokens(&request_messages)
+    } else {
+        0
+    };
     let context_tokens: u64 = if session_id.is_some() && routing_budget.is_some() {
-        session_router::actual_context_tokens(&request_messages, &model_name_only)
+        if common::tokenizer::has_dedicated_tokenizer(&model_name_only) {
+            session_router::actual_context_tokens(&request_messages, &model_name_only)
+        } else {
+            baseline_tokens
+        }
     } else {
         0
     };
@@ -432,6 +442,12 @@ async fn llm_chat_inner(
         }
     };
 
+    let candidate_context_tokens = if session_id.is_some() && routing_budget.is_some() {
+        session_router::candidate_context_tokens_for_model(&request_messages, &candidate_model)
+    } else {
+        None
+    };
+
     let decision = session_router::route(
         &state.orchestrator_service,
         routing_budget.as_ref(),
@@ -440,6 +456,7 @@ async fn llm_chat_inner(
             tenant_id: tenant_id.as_deref(),
             prefix_hash: request_prefix_hash,
             context_tokens,
+            candidate_context_tokens,
             candidate_model: &candidate_model,
             candidate_route: candidate_route.as_deref(),
             requested_model: &alias_resolved_model,
@@ -513,6 +530,7 @@ async fn llm_chat_inner(
             cost_rates,
             cache_read_discount,
             context_tokens: decision.cached_tokens,
+            baseline_tokens,
             gc_ttl: decision.gc_ttl,
         });
 

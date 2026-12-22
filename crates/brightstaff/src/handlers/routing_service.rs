@@ -285,6 +285,14 @@ async fn routing_decision_inner(
     match routing_result {
         Ok(result) => {
             let candidate_model = result.model_name.clone();
+            let candidate_context_tokens = if session_id.is_some() && routing_budget.is_some() {
+                session_router::candidate_context_tokens_for_model(
+                    &request_messages,
+                    &candidate_model,
+                )
+            } else {
+                None
+            };
             let decision = session_router::route(
                 &orchestrator_service,
                 routing_budget.as_ref(),
@@ -293,6 +301,7 @@ async fn routing_decision_inner(
                     tenant_id: tenant_id.as_deref(),
                     prefix_hash: request_prefix_hash,
                     context_tokens,
+                    candidate_context_tokens,
                     candidate_model: &candidate_model,
                     candidate_route: result.route_name.as_deref(),
                     requested_model: &requested_model,

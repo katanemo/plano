@@ -47,14 +47,43 @@ pub fn switch_cost_in_usd(
     candidate_uncached_rate: f64,
     candidate_cached_rate: f64,
 ) -> f64 {
-    let warm = candidate_warm_tokens.min(context_tokens);
-    let fresh = context_tokens - warm;
+    switch_cost_in_usd_for_contexts(
+        context_tokens,
+        context_tokens,
+        candidate_warm_tokens,
+        anchor_read_rate,
+        candidate_uncached_rate,
+        candidate_cached_rate,
+    )
+}
+
+/// Input-cost of moving a session off its anchor onto `candidate` when anchor and
+/// candidate count the same conversation into different token totals due to tokenizer
+/// variance across model families.
+pub fn switch_cost_in_usd_for_contexts(
+    anchor_context_tokens: u64,
+    candidate_context_tokens: u64,
+    candidate_warm_tokens: u64,
+    anchor_read_rate: f64,
+    candidate_uncached_rate: f64,
+    candidate_cached_rate: f64,
+) -> f64 {
+    let warm = candidate_warm_tokens.min(candidate_context_tokens);
+    let fresh = candidate_context_tokens - warm;
     let candidate_cost = (fresh as f64 * candidate_uncached_rate
         + warm as f64 * candidate_cached_rate)
         / TOKENS_PER_MILLION;
-    let anchor_cost = context_tokens as f64 * anchor_read_rate / TOKENS_PER_MILLION;
+    let anchor_cost = anchor_context_tokens as f64 * anchor_read_rate / TOKENS_PER_MILLION;
     candidate_cost - anchor_cost
 }
+
+#[derive(Clone, Copy, Debug)]
+struct TokenizerScale {
+    ema_ratio: f64,
+}
+
+const TOKENIZER_EMA_ALPHA: f64 = 0.25;
+const MIN_OBSERVATION_BASELINE_TOKENS: u64 = 100;
 
 pub struct OrchestratorService {
     orchestrator_url: String,
@@ -66,6 +95,7 @@ pub struct OrchestratorService {
     session_cache: Option<Arc<dyn SessionCache>>,
     session_ttl: Duration,
     tenant_header: Option<String>,
+    tokenizer_scales: Arc<std::sync::RwLock<HashMap<String, TokenizerScale>>>,
 }
 
 #[derive(Debug, Error)]
@@ -102,6 +132,7 @@ impl OrchestratorService {
             session_cache: None,
             session_ttl: Duration::from_secs(DEFAULT_SESSION_TTL_SECONDS),
             tenant_header: None,
+            tokenizer_scales: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
     }
 
@@ -141,6 +172,7 @@ impl OrchestratorService {
             session_cache: Some(session_cache),
             session_ttl,
             tenant_header,
+            tokenizer_scales: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
     }
 
@@ -278,6 +310,67 @@ impl OrchestratorService {
     /// is missing for either side so the caller can fail open (switch freely) rather than
     /// veto the router on guesswork. `cache_read_discount` estimates a model's cached-read
     /// rate when the feed doesn't publish one. Negative when the switch is outright cheaper.
+    /// Record an empirical prompt-token observation for `model` relative to the canonical
+    /// request-side baseline tokenizer count. Returns the raw `observed / baseline` ratio
+    /// when both counts are large enough to be informative.
+    pub fn record_tokenizer_observation(
+        &self,
+        model: &str,
+        baseline_tokens: u64,
+        observed_prompt_tokens: u64,
+    ) -> Option<f64> {
+        if baseline_tokens < MIN_OBSERVATION_BASELINE_TOKENS || observed_prompt_tokens == 0 {
+            return None;
+        }
+        let raw_ratio = observed_prompt_tokens as f64 / baseline_tokens as f64;
+        let clamped = raw_ratio.clamp(0.5, 2.5);
+        let normalized_model = model.trim().to_ascii_lowercase();
+        if normalized_model.is_empty() {
+            return Some(raw_ratio);
+        }
+        let family_key = normalized_model
+            .split_once('/')
+            .map(|(provider, _)| format!("family:{provider}"));
+
+        if let Ok(mut scales) = self.tokenizer_scales.write() {
+            let update_entry = |scales: &mut HashMap<String, TokenizerScale>, key: String| {
+                scales
+                    .entry(key)
+                    .and_modify(|entry| {
+                        entry.ema_ratio = TOKENIZER_EMA_ALPHA * clamped
+                            + (1.0 - TOKENIZER_EMA_ALPHA) * entry.ema_ratio;
+                    })
+                    .or_insert(TokenizerScale { ema_ratio: clamped });
+            };
+            update_entry(&mut scales, normalized_model);
+            if let Some(fkey) = family_key {
+                update_entry(&mut scales, fkey);
+            }
+        }
+        Some(raw_ratio)
+    }
+
+    /// Return the empirical tokenizer multiplier (`observed_prompt / baseline_tiktoken`) for
+    /// `model`, preferring model-specific observations, then provider-family observations,
+    /// defaulting to `1.0` when unseen.
+    pub fn tokenizer_scale_for_model(&self, model: &str) -> f64 {
+        let normalized = model.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return 1.0;
+        }
+        if let Ok(scales) = self.tokenizer_scales.read() {
+            if let Some(entry) = scales.get(&normalized) {
+                return entry.ema_ratio;
+            }
+            if let Some((provider, _)) = normalized.split_once('/') {
+                if let Some(entry) = scales.get(&format!("family:{provider}")) {
+                    return entry.ema_ratio;
+                }
+            }
+        }
+        1.0
+    }
+
     pub async fn estimate_switch_cost_in_usd(
         &self,
         context_tokens: u64,
@@ -286,10 +379,31 @@ impl OrchestratorService {
         candidate_warm_tokens: u64,
         cache_read_discount: f64,
     ) -> Option<f64> {
+        self.estimate_switch_cost_in_usd_per_side(
+            context_tokens,
+            context_tokens,
+            anchor_model,
+            candidate_model,
+            candidate_warm_tokens,
+            cache_read_discount,
+        )
+        .await
+    }
+
+    pub async fn estimate_switch_cost_in_usd_per_side(
+        &self,
+        anchor_context_tokens: u64,
+        candidate_context_tokens: u64,
+        anchor_model: &str,
+        candidate_model: &str,
+        candidate_warm_tokens: u64,
+        cache_read_discount: f64,
+    ) -> Option<f64> {
         let anchor = self.model_rates(anchor_model).await?;
         let candidate = self.model_rates(candidate_model).await?;
-        Some(switch_cost_in_usd(
-            context_tokens,
+        Some(switch_cost_in_usd_for_contexts(
+            anchor_context_tokens,
+            candidate_context_tokens,
             candidate_warm_tokens,
             anchor.cached_input_rate(cache_read_discount),
             candidate.input_per_million,
@@ -729,5 +843,52 @@ mod tests {
         let cold = switch_cost_in_usd(100_000, 0, 0.3, 2.0, 0.5);
         assert!((cold - 0.17).abs() < 1e-9, "cold cost {cold} != 0.17");
         assert!(warm < cold, "returning to a warm model must be cheaper");
+    }
+
+    #[test]
+    fn per_side_context_tokens_adjusts_candidate_cost_and_warm_clamp() {
+        // Anchor (e.g. OpenAI) sees 100k tokens at 0.3/M ($0.03). Candidate (e.g. Anthropic)
+        // tokenizes the same conversation 25% higher (125k tokens) at 3.0/M uncached:
+        //   candidate = 125k x 3.0 / 1M = $0.375
+        //   anchor    = 100k x 0.3 / 1M = $0.030
+        //   switch    = $0.345 (vs $0.270 if anchor's 100k were reused blindly).
+        let cold = switch_cost_in_usd_for_contexts(100_000, 125_000, 0, 0.3, 3.0, 0.3);
+        assert!((cold - 0.345).abs() < 1e-9, "cold per-side {cold} != 0.345");
+
+        // On a warm return holding 110k candidate tokens (above anchor's 100k, below
+        // candidate's 125k), warm tokens clamp against candidate_context_tokens (125k):
+        //   fresh     = 125k - 110k = 15k at 3.0/M ($0.045)
+        //   warm      = 110k at 0.3/M ($0.033)
+        //   candidate = $0.078 -> switch = 0.078 - 0.030 = $0.048.
+        let warm = switch_cost_in_usd_for_contexts(100_000, 125_000, 110_000, 0.3, 3.0, 0.3);
+        assert!((warm - 0.048).abs() < 1e-9, "warm per-side {warm} != 0.048");
+    }
+
+    #[tokio::test]
+    async fn empirical_tokenizer_scale_prefers_model_then_family_and_smooths_ema() {
+        let orch = make_orchestrator_service(600, 16);
+        assert!((orch.tokenizer_scale_for_model("anthropic/claude-sonnet-4-5") - 1.0).abs() < 1e-9);
+
+        // Ignore tiny prompts below the observation threshold.
+        assert!(orch
+            .record_tokenizer_observation("anthropic/claude-sonnet-4-5", 50, 100)
+            .is_none());
+
+        // First observation seeds EMA directly for both the model and its provider family.
+        let raw = orch
+            .record_tokenizer_observation("anthropic/claude-sonnet-4-5", 1_000, 1_200)
+            .unwrap();
+        assert!((raw - 1.2).abs() < 1e-9);
+        assert!((orch.tokenizer_scale_for_model("anthropic/claude-sonnet-4-5") - 1.2).abs() < 1e-9);
+        // Unseen sibling model in the same family inherits the family factor (1.2).
+        assert!((orch.tokenizer_scale_for_model("anthropic/claude-opus-4-1") - 1.2).abs() < 1e-9);
+        // Other families stay at 1.0.
+        assert!((orch.tokenizer_scale_for_model("openai/gpt-4o") - 1.0).abs() < 1e-9);
+
+        // Second observation smooths via EMA (0.25 * 1.4 + 0.75 * 1.2 = 1.25).
+        orch.record_tokenizer_observation("anthropic/claude-sonnet-4-5", 1_000, 1_400);
+        assert!(
+            (orch.tokenizer_scale_for_model("anthropic/claude-sonnet-4-5") - 1.25).abs() < 1e-9
+        );
     }
 }

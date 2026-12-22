@@ -209,6 +209,14 @@ pub mod plano {
     /// full re-ingest. Zero for a first-time (cold) switch.
     pub const SWITCH_CANDIDATE_WARM_TOKENS: &str = "plano.switch.candidate_warm_tokens";
 
+    /// Candidate-side context tokens used to price the switch after accounting for
+    /// cross-model tokenizer differences.
+    pub const SWITCH_CANDIDATE_CONTEXT_TOKENS: &str = "plano.switch.candidate_context_tokens";
+
+    /// Observed ratio between the upstream provider's reported prompt_tokens and the
+    /// canonical request-side baseline tokenizer count.
+    pub const TOKENIZER_SCALE_RATIO: &str = "plano.tokenizer.scale_ratio";
+
     /// The overhead ceiling (USD) available when the switch was evaluated —
     /// `max_switch_spend_pct% * baseline`. A paid switch is allowed while cumulative spend
     /// plus this switch's cost stays under it. Directly comparable to `cost_in_usd`.
