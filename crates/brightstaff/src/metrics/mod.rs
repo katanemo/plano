@@ -449,3 +449,14 @@ pub fn record_session_switch_decision(decision: &'static str, reason: &'static s
     )
     .increment(1);
 }
+
+/// Record the observed `(provider_prompt_tokens / canonical_baseline_tokens)` ratio so
+/// cross-model tokenizer variance can be measured in production.
+pub fn record_tokenizer_scale_ratio(provider: &str, model: &str, ratio: f64) {
+    histogram!(
+        "brightstaff_tokenizer_scale_ratio",
+        "provider" => provider.to_string(),
+        "model" => model.to_string(),
+    )
+    .record(ratio);
+}

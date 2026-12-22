@@ -235,6 +235,9 @@ pub struct SessionUpdateCtx {
     pub cache_read_discount: f64,
     /// Context-size count to fall back to when the response carries no usage block.
     pub context_tokens: u64,
+    /// Canonical baseline request-side token count (`gpt-4o` BPE) for measuring
+    /// cross-model tokenizer variance against real provider `prompt_tokens`.
+    pub baseline_tokens: u64,
     /// GC bound to store the refreshed binding with.
     pub gc_ttl: Duration,
 }
@@ -332,16 +335,30 @@ impl ObservableStreamProcessor {
             cost_rates,
             cache_read_discount,
             context_tokens,
+            baseline_tokens,
             gc_ttl,
         } = update;
 
         // Prefer the real prompt-token count (the tokens a future switch would re-read)
         // over the request-side estimate; fall back to the estimate when absent.
-        let cached_tokens = usage
-            .prompt_tokens
-            .filter(|&p| p > 0)
-            .map(|p| p as u64)
-            .unwrap_or(context_tokens);
+        let observed_prompt = usage.prompt_tokens.filter(|&p| p > 0).map(|p| p as u64);
+        let cached_tokens = observed_prompt.unwrap_or(context_tokens);
+
+        if let Some(prompt_tokens) = observed_prompt {
+            if let Some(ratio) = orchestrator.record_tokenizer_observation(
+                &anchor_model,
+                baseline_tokens,
+                prompt_tokens,
+            ) {
+                let (provider, _) = bs_metrics::split_provider_model(&anchor_model);
+                bs_metrics::record_tokenizer_scale_ratio(provider, &anchor_model, ratio);
+                let span = tracing::Span::current();
+                let otel_span = span.context();
+                otel_span
+                    .span()
+                    .set_attribute(KeyValue::new(plano::TOKENIZER_SCALE_RATIO, ratio));
+            }
+        }
 
         // Refine the anchor's route-history entry with the real context size, so a later
         // return to this model prices its warm portion off actual usage.

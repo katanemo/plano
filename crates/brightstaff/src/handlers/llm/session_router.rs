@@ -229,6 +229,9 @@ pub struct RouteFacts<'a> {
     /// count of the real messages; the binding's usage-refined count is preferred when
     /// warm (see [`actual_context_tokens`]).
     pub context_tokens: u64,
+    /// Optional candidate-side context count computed with the candidate model's own
+    /// tokenizer when known (from request messages).
+    pub candidate_context_tokens: Option<u64>,
     /// The model the quality router picked for this request.
     pub candidate_model: &'a str,
     pub candidate_route: Option<&'a str>,
@@ -286,6 +289,26 @@ pub fn actual_context_tokens(messages: &[Message], model: &str) -> u64 {
     match common::tokenizer::token_count(model, &text) {
         Ok(count) => count as u64,
         Err(_) => (text.len() / 4) as u64,
+    }
+}
+
+/// Canonical request-side baseline token count (`gpt-4o` BPE), used as the common
+/// denominator when recording empirical per-model prompt-token ratios.
+pub fn baseline_context_tokens(messages: &[Message]) -> u64 {
+    actual_context_tokens(messages, "gpt-4o")
+}
+
+/// Count `messages` using `candidate_model`'s own BPE tokenizer when known. Returns `None`
+/// when `candidate_model` falls back to the generic estimator so empirical usage ratios
+/// can be applied instead.
+pub fn candidate_context_tokens_for_model(
+    messages: &[Message],
+    candidate_model: &str,
+) -> Option<u64> {
+    if common::tokenizer::has_dedicated_tokenizer(candidate_model) {
+        Some(actual_context_tokens(messages, candidate_model))
+    } else {
+        None
     }
 }
 
@@ -389,6 +412,7 @@ pub async fn route(
     let mut cost_opt: Option<f64> = None;
     let mut ceiling_opt: Option<f64> = None;
     let mut candidate_warm_tokens: u64 = 0;
+    let mut candidate_context_tokens_opt: Option<u64> = None;
     let mut counterfactual: Option<String> = None;
     let decision_label: &'static str;
     let reason: &'static str;
@@ -438,6 +462,35 @@ pub async fn route(
                 // spent on switching over this warm episode.
                 let ceiling = (cfg.max_switch_spend_pct / 100.0) * baseline_usd;
                 ceiling_opt = Some(ceiling);
+                let anchor_ratio = orchestrator.tokenizer_scale_for_model(&b.anchor_model);
+                let candidate_ratio = orchestrator.tokenizer_scale_for_model(facts.candidate_model);
+                let candidate_context_tokens = if b.cached_tokens == 0 {
+                    if let Some(exact) = facts.candidate_context_tokens {
+                        exact
+                    } else if (candidate_ratio - anchor_ratio).abs() > f64::EPSILON {
+                        ((context_tokens as f64) * (candidate_ratio / anchor_ratio))
+                            .round()
+                            .max(1.0) as u64
+                    } else {
+                        context_tokens
+                    }
+                } else if let (Some(exact_candidate), true) = (
+                    facts.candidate_context_tokens,
+                    facts.context_tokens > 0
+                        && common::tokenizer::has_dedicated_tokenizer(&b.anchor_model),
+                ) {
+                    ((context_tokens as f64)
+                        * (exact_candidate as f64 / facts.context_tokens as f64))
+                        .round()
+                        .max(1.0) as u64
+                } else if (candidate_ratio - anchor_ratio).abs() > f64::EPSILON {
+                    ((context_tokens as f64) * (candidate_ratio / anchor_ratio))
+                        .round()
+                        .max(1.0) as u64
+                } else {
+                    context_tokens
+                };
+                candidate_context_tokens_opt = Some(candidate_context_tokens);
                 // Credit any context the candidate still has cached from an earlier visit
                 // this session: a return to a still-warm model re-reads only the tokens
                 // appended since, not the whole context (the A→B→A case).
@@ -449,11 +502,12 @@ pub async fn route(
                         now.duration_since(v.last_used).unwrap_or(Duration::MAX)
                             <= warmth_window(&capability_for_model(facts.candidate_model))
                     })
-                    .map(|v| v.cached_tokens.min(context_tokens))
+                    .map(|v| v.cached_tokens.min(candidate_context_tokens))
                     .unwrap_or(0);
                 match orchestrator
-                    .estimate_switch_cost_in_usd(
+                    .estimate_switch_cost_in_usd_per_side(
                         context_tokens,
+                        candidate_context_tokens,
                         &b.anchor_model,
                         facts.candidate_model,
                         candidate_warm_tokens,
@@ -628,6 +682,12 @@ pub async fn route(
                 tracing_plano::SWITCH_CANDIDATE_WARM_TOKENS,
                 candidate_warm_tokens as i64,
             ));
+            if let Some(cand_tokens) = candidate_context_tokens_opt {
+                span.set_attribute(KeyValue::new(
+                    tracing_plano::SWITCH_CANDIDATE_CONTEXT_TOKENS,
+                    cand_tokens as i64,
+                ));
+            }
             if let Some(ceiling) = ceiling_opt {
                 span.set_attribute(KeyValue::new(
                     tracing_plano::SWITCH_OVERHEAD_CEILING_IN_USD,
@@ -853,6 +913,7 @@ mod tests {
             tenant_id: None,
             prefix_hash: Some(1),
             context_tokens: 0,
+            candidate_context_tokens: None,
             candidate_model: candidate,
             candidate_route: None,
             requested_model: CLIENT_MODEL,
@@ -943,6 +1004,7 @@ mod tests {
             tenant_id: None,
             prefix_hash: Some(1),
             context_tokens: 0,
+            candidate_context_tokens: None,
             candidate_model: "openai/pricey",
             candidate_route: None,
             requested_model: CLIENT_MODEL,
@@ -1060,6 +1122,7 @@ mod tests {
             tenant_id: None,
             prefix_hash: Some(1),
             context_tokens: 100_000,
+            candidate_context_tokens: None,
             candidate_model: candidate,
             candidate_route: None,
             requested_model: CLIENT_MODEL,
@@ -1739,6 +1802,7 @@ mod tests {
                 tenant_id: None,
                 prefix_hash: Some(2),
                 context_tokens: 1_000,
+                candidate_context_tokens: None,
                 candidate_model: "google/cheap",
                 candidate_route: Some("summarize"),
                 requested_model: "anthropic/small-fast",
@@ -1834,6 +1898,213 @@ mod tests {
         assert!(
             stored.last_used.elapsed().unwrap() < Duration::from_secs(5),
             "the binding should have been refreshed"
+        );
+    }
+
+    #[tokio::test]
+    async fn observed_cross_model_tokenizer_variance_adjusts_switch_cost_and_veto() {
+        let orch = orch_with_rates();
+        // Record empirical tokenizer scales: OpenAI baseline 1.0x, Anthropic 1.25x.
+        orch.record_tokenizer_observation("openai/pricey", 10_000, 10_000);
+        orch.record_tokenizer_observation("anthropic/expensive", 10_000, 12_500);
+
+        // Anchor on OpenAI `pricey` with 100k cached tokens ($0.50/M cached -> $0.05/turn).
+        // Baseline = 1.00 + 0.05 = 1.05; at 25% cap ceiling = $0.2625.
+        // Without cross-model adjustment: 100k * 3.0 - 100k * 0.5 = $0.250 (would allow).
+        // With 1.25x Anthropic scale: 125k * 3.0 - 100k * 0.5 = $0.325 (must veto).
+        orch.store_binding(
+            "s-veto",
+            None,
+            SessionBinding {
+                anchor_model: "openai/pricey".to_string(),
+                default_model: "openai/pricey".to_string(),
+                requested_model: CLIENT_MODEL.to_string(),
+                route_name: None,
+                prefix_hash: Some(1),
+                last_used: SystemTime::now(),
+                cached_tokens: 100_000,
+                baseline_usd: 1.00,
+                switch_spend_usd: 0.0,
+                switches: 0,
+                session_cost_usd: 0.0,
+                history: Vec::new(),
+            },
+            Some(Duration::from_secs(3600)),
+        )
+        .await;
+
+        let st = routing_budget(25.0);
+        let vetoed = route(
+            &orch,
+            Some(&st),
+            RouteFacts {
+                session_id: Some("s-veto"),
+                tenant_id: None,
+                prefix_hash: Some(1),
+                context_tokens: 100_000,
+                candidate_context_tokens: None,
+                candidate_model: "anthropic/expensive",
+                candidate_route: None,
+                requested_model: CLIENT_MODEL,
+            },
+        )
+        .await;
+        assert_eq!(
+            vetoed.model, "openai/pricey",
+            "1.25x candidate cost must trip cap"
+        );
+        assert_eq!(vetoed.switches, 0);
+
+        // With sufficient ceiling ($0.3875 > $0.325), the switch completes and records $0.325.
+        orch.store_binding(
+            "s-allow",
+            None,
+            SessionBinding {
+                anchor_model: "openai/pricey".to_string(),
+                default_model: "openai/pricey".to_string(),
+                requested_model: CLIENT_MODEL.to_string(),
+                route_name: None,
+                prefix_hash: Some(1),
+                last_used: SystemTime::now(),
+                cached_tokens: 100_000,
+                baseline_usd: 1.50,
+                switch_spend_usd: 0.0,
+                switches: 0,
+                session_cost_usd: 0.0,
+                history: Vec::new(),
+            },
+            Some(Duration::from_secs(3600)),
+        )
+        .await;
+        let allowed = route(
+            &orch,
+            Some(&st),
+            RouteFacts {
+                session_id: Some("s-allow"),
+                tenant_id: None,
+                prefix_hash: Some(1),
+                context_tokens: 100_000,
+                candidate_context_tokens: None,
+                candidate_model: "anthropic/expensive",
+                candidate_route: None,
+                requested_model: CLIENT_MODEL,
+            },
+        )
+        .await;
+        assert_eq!(allowed.model, "anthropic/expensive");
+        assert!(
+            (allowed.switch_spend_usd - 0.325).abs() < 1e-6,
+            "spend {} != 0.325",
+            allowed.switch_spend_usd
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_return_clamps_against_candidate_scaled_context() {
+        let orch = orch_with_rates();
+        orch.record_tokenizer_observation("openai/pricey", 10_000, 10_000);
+        orch.record_tokenizer_observation("anthropic/expensive", 10_000, 12_500);
+
+        // Anchor on OpenAI (100k tokens), returning to warm Anthropic visit holding 110k
+        // Anthropic tokens. Scaled candidate context = 125k -> fresh = 15k at 3.0/M ($0.045),
+        // warm = 110k at 0.3/M ($0.033), anchor = 100k at 0.5/M ($0.050) -> cost = $0.028.
+        orch.store_binding(
+            "s-warm",
+            None,
+            SessionBinding {
+                anchor_model: "openai/pricey".to_string(),
+                default_model: "openai/pricey".to_string(),
+                requested_model: CLIENT_MODEL.to_string(),
+                route_name: None,
+                prefix_hash: Some(1),
+                last_used: SystemTime::now() - Duration::from_secs(30),
+                cached_tokens: 100_000,
+                baseline_usd: 1.00,
+                switch_spend_usd: 0.0,
+                switches: 1,
+                session_cost_usd: 0.0,
+                history: vec![RouteVisit {
+                    model: "anthropic/expensive".to_string(),
+                    last_used: SystemTime::now() - Duration::from_secs(30),
+                    cached_tokens: 110_000,
+                }],
+            },
+            Some(Duration::from_secs(3600)),
+        )
+        .await;
+
+        let st = routing_budget(25.0);
+        let d = route(
+            &orch,
+            Some(&st),
+            RouteFacts {
+                session_id: Some("s-warm"),
+                tenant_id: None,
+                prefix_hash: Some(1),
+                context_tokens: 100_000,
+                candidate_context_tokens: None,
+                candidate_model: "anthropic/expensive",
+                candidate_route: None,
+                requested_model: CLIENT_MODEL,
+            },
+        )
+        .await;
+        assert_eq!(d.model, "anthropic/expensive");
+        assert!(
+            (d.switch_spend_usd - 0.028).abs() < 1e-6,
+            "warm return spend {} != 0.028",
+            d.switch_spend_usd
+        );
+    }
+
+    #[tokio::test]
+    async fn dedicated_candidate_tokenizer_count_prices_candidate_side() {
+        let orch = orch_with_rates();
+        // Decision-endpoint style binding (b.cached_tokens == 0) with request-side
+        // candidate_context_tokens = 120k vs anchor context_tokens = 100k:
+        // candidate = 120k * 3.0 / 1M ($0.36) - anchor = 100k * 0.5 / 1M ($0.05) = $0.31.
+        orch.store_binding(
+            "s-dedicated",
+            None,
+            SessionBinding {
+                anchor_model: "openai/pricey".to_string(),
+                default_model: "openai/pricey".to_string(),
+                requested_model: CLIENT_MODEL.to_string(),
+                route_name: None,
+                prefix_hash: Some(1),
+                last_used: SystemTime::now(),
+                cached_tokens: 0,
+                baseline_usd: 2.00,
+                switch_spend_usd: 0.0,
+                switches: 0,
+                session_cost_usd: 0.0,
+                history: Vec::new(),
+            },
+            Some(Duration::from_secs(3600)),
+        )
+        .await;
+
+        let st = routing_budget(25.0);
+        let d = route(
+            &orch,
+            Some(&st),
+            RouteFacts {
+                session_id: Some("s-dedicated"),
+                tenant_id: None,
+                prefix_hash: Some(1),
+                context_tokens: 100_000,
+                candidate_context_tokens: Some(120_000),
+                candidate_model: "anthropic/expensive",
+                candidate_route: None,
+                requested_model: CLIENT_MODEL,
+            },
+        )
+        .await;
+        assert_eq!(d.model, "anthropic/expensive");
+        assert!(
+            (d.switch_spend_usd - 0.31).abs() < 1e-6,
+            "dedicated candidate spend {} != 0.31",
+            d.switch_spend_usd
         );
     }
 }
