@@ -85,6 +85,29 @@ providers:
   - digitalocean/multi-qa-mpnet-base-dot-v1
   - digitalocean/qwen3-embedding-0.6b
   - digitalocean/router:software-engineering
+  flexai:
+  - flexai/DeepSeek-V4.1-Flash-1017
+  - flexai/DeepSeek-V4.1-Flash-1214
+  - flexai/DeepSeek-V4-Flash-0731
+  - flexai/Ergo
+  - flexai/gemma-4-26B-A4B-it
+  - flexai/GLM-5.2
+  - flexai/GLM-5.3-Flash
+  - flexai/gpt-oss-120b
+  - flexai/Meta-Llama-3.1-8B-Instruct-FP8
+  - flexai/Llama-3.3-70B-Instruct-FP8
+  - flexai/MiMo-V2.6-Flash-RL
+  - flexai/MiniMax-M3.1-Flash
+  - flexai/Mistral-Nemo-Instruct-2407-FP8
+  - flexai/Muse-Glimmer-30B
+  - flexai/NVIDIA-Nemotron-3.5-Lightning-30B-A3B
+  - flexai/Qwen3.5-9B
+  - flexai/Qwen3.6-27B-FP8
+  - flexai/Qwen3.8-27B
+  - flexai/Qwen4-35B-A3B
+  - flexai/gemma-4-31b-it
+  - flexai/Qwen3-Coder-30B-A3B-Instruct-FP8
+  - flexai/Qwen3.6-35B-A3B-FP8
   google:
   - google/gemini-2.5-flash
   - google/gemini-2.5-pro
@@ -400,6 +423,6 @@ providers:
   - z-ai/glm-5.3-flash
   - z-ai/glm-5.3-flashx
 metadata:
-  total_providers: 15
-  total_models: 383
+  total_providers: 16
+  total_models: 405
   last_updated: 2026-09-28T17:49:06.858321+00:00

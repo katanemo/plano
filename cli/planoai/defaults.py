@@ -105,6 +105,15 @@ PROVIDER_DEFAULTS: list[ProviderDefault] = [
         base_url="https://api.edenai.run/v3",
         model_pattern="edenai/*",
     ),
+    # FlexAI serves open-weight models behind an OpenAI-compatible API. There is
+    # no built-in Envoy cluster for it, so config validation requires base_url
+    # (EU region: https://eu.api.flex.ai/v1).
+    ProviderDefault(
+        name="flexai",
+        env_var="FLEXAI_API_KEY",
+        base_url="https://api.flex.ai/v1",
+        model_pattern="flexai/*",
+    ),
 ]
 
 
